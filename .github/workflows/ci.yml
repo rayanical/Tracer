@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  verify-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch native DuckDB v1.5.6 C library
+        run: sh scripts/fetch-duckdb.sh
+      - name: Verify Blood packages, typecheck, tests, and release build
+        run: |
+          blood pkg lock
+          blood check --all-errors
+          blood test --engine native
+          blood build tracer.main --opt 3 -o dist/tracer
+          ./dist/tracer --version
+      - name: Verify standalone macOS .app and DMG bundle
+        run: |
+          sh scripts/bundle-macos.sh
+          ./dist/Tracer.app/Contents/MacOS/tracer --version

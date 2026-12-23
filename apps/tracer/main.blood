@@ -1,0 +1,246 @@
+namespace tracer
+
+/// Run headless benchmark mode (`tracer --bench <csv_path> <name>` or `tracer --bench-startup`).
+/// Measures exact cold startup, CSV ingestion + profiling, cold/warm DuckDB aggregation,
+/// checksum parity, and process peak RSS for apples-to-apples comparison against legacy Analytico.
+priv fn run_bench_cli(args: [str]) -> u8 needs { duckdb.Native, std.sys.Host } {
+    if args[0] == "--bench-startup" {
+        let t0 = std.sys.Clock.now()
+        let ws = engine.Workspace.open("", "", 4) catch { _ => return 1u8 }
+        let ver = duckdb.library_version()
+        let t1 = std.sys.Clock.now()
+        let rss = duckdb.peak_rss_bytes()
+        ws.close()
+        let dt_ms = (t1 - t0).to_f64() / 1_000_000.0
+        let rss_mib = rss.to_f64() / (1024.0 * 1024.0)
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"duckdb\":\"${ver}\",\"startup_ms\":${dt_ms},\"peak_rss_mib\":${rss_mib}}\n"))
+        return 0u8
+    }
+
+    if args.len() < 3 {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("usage: tracer --bench <csv_path> <name>\n"))
+        return 2u8
+    }
+    let csv_path = args[1]
+    let name = args[2]
+    let ws = engine.Workspace.open("", "", 4) catch {
+        e => {
+            std.sys.Stdio.eprintln("open failed: ${e.message}")
+            return 1u8
+        }
+    }
+    defer ws.close()
+
+    let t0 = std.sys.Clock.now()
+    let meta = ws.import_file(csv_path, engine.ImportSettings {}) catch {
+        e => {
+            std.sys.Stdio.eprintln("ingest failed: ${e.message}")
+            return 1u8
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let ingest_ms = (t1 - t0).to_f64() / 1_000_000.0
+
+    let req = if name == "gapminder" {
+        engine.AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "continent",
+            y_axis_keys: ["life_exp"],
+            aggregation: .Mean,
+            limit: 50,
+        }
+    } else {
+        engine.AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "category",
+            y_axis_keys: ["amount_usd"],
+            aggregation: .Sum,
+            limit: 50,
+        }
+    }
+
+    let tc0 = std.sys.Clock.now()
+    let cold_res = ws.aggregate(req.clone()) catch {
+        e => {
+            std.sys.Stdio.eprintln("aggregate failed: ${e.message}")
+            return 1u8
+        }
+    }
+    let tc1 = std.sys.Clock.now()
+    let cold_ms = (tc1 - tc0).to_f64() / 1_000_000.0
+
+    let warm_total_ms = 0.0
+    for _ in 0..5u64 {
+        let tw0 = std.sys.Clock.now()
+        let rep = ws.aggregate(req.clone()) catch { _ => return 1u8 }
+        let tw1 = std.sys.Clock.now()
+        warm_total_ms += (tw1 - tw0).to_f64() / 1_000_000.0
+        if rep.points.len() != cold_res.points.len() { return 1u8 }
+    }
+    let warm_avg_ms = warm_total_ms / 5.0
+
+    let checksum = 0.0
+    for pt in cold_res.points {
+        if pt.values.len() > 0 { checksum += pt.values[0] }
+    }
+    let rss_mib = duckdb.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)
+    let json = "{\"dataset\":\"${name}\",\"rows\":${meta.row_count},\"columns\":${meta.columns.len()},\"ingest_ms\":${ingest_ms},\"query_cold_ms\":${cold_ms},\"query_warm_ms\":${warm_avg_ms},\"peak_rss_mib\":${rss_mib},\"chart_points\":${cold_res.points.len()},\"checksum\":${checksum}}\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(json))
+    0u8
+}
+
+priv fn run_desktop_loop(mut ws: engine.Workspace, args: [str]) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    duckdb.Native,
+    sql.Db,
+    net_curl.HttpClient,
+    ui.WindowHost,
+    ui.desktop.Host,
+    ui.desktop.CredentialHost,
+} {
+    let _ = try engine.init_workspace_schema()
+    let state = AppState {}
+    hydrate_keychain(mut state)
+
+    // Auto-load CLI file arg, restore saved local workspace, or load bundled Gapminder demo
+    if args.len() >= 2 && args[0] == "--open" {
+        load_dataset_into_state(mut ws, mut state, args[1])
+    } else {
+        let restored = restore_workspace_from_db(mut ws, mut state)
+        if !restored {
+            let demo = resolve_gapminder_path()
+            if std.sys.Fs.exists(demo) ?? false {
+                load_dataset_into_state(mut ws, mut state, demo)
+            }
+        }
+    }
+
+    // Launch native Metal GPU desktop window via Blood's `ui.app.Runner`
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        let th: ui.tokens.Theme = if state.dark_mode { .Dark } else { .Light }
+        r.sh.window_with(
+            ui.app.MAIN,
+            "Tracer — Local-First AI Analytics",
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size.new(1320.0, 840.0),
+                    min: .Some(ui.app.Size.new(960.0, 640.0)),
+                },
+                theme: th,
+            },
+        )
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                return 2u8
+            }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_app(state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut ws, mut state, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+/// Standalone native desktop application entrypoint (`tracer.main`).
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        duckdb.Native,
+        net_curl.CurlNative,
+        net_curl.Live,
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+        ui.desktop.KeychainSys,
+        ui.desktop.CredentialHost.Live,
+    } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            if args[0] == "--version" {
+                let ver = duckdb.library_version()
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Tracer 1.0.0 (Blood Native + Blood UI + DuckDB ${ver})\n"))
+                return 0u8
+            }
+            if args[0] == "--bench" || args[0] == "--bench-startup" {
+                return run_bench_cli(args)
+            }
+        }
+
+        // Prepare persistent local workspace directory (~/.tracer) for SQLite metadata & DuckDB
+        let home = std.os.env("HOME") catch { _ => "" }
+        let ws_dir = if !home.is_empty() { "${home}/.tracer" } else { "" }
+        if !ws_dir.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(ws_dir)
+        }
+        let sqlite_path = if !ws_dir.is_empty() { "${ws_dir}/workspace.sqlite" } else { "" }
+        let duck_spill = if !ws_dir.is_empty() { "${ws_dir}/spill" } else { "" }
+
+        // Open embedded local DuckDB analytical workspace
+        let ws = engine.Workspace.open("", duck_spill, 4) catch {
+            e => {
+                std.sys.Stdio.eprintln("Failed to open DuckDB: ${e.message}")
+                return 1u8
+            }
+        }
+        defer ws.close()
+
+        if !sqlite_path.is_empty() {
+            let db_res = try {
+                provide { sql.sqlite.Open(sqlite_path, sql.sqlite.OpenOptions {}) } {
+                    run_desktop_loop(mut ws, args)
+                }
+            }
+            if db_res is .Ok(code) { return code }
+        }
+        provide { sql.sqlite.Memory } {
+            run_desktop_loop(mut ws, args)
+        } catch { _ => 1u8 }
+    }
+}

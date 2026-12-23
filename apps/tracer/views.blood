@@ -1,0 +1,672 @@
+namespace tracer
+
+/// Render the complete Tracer desktop workspace using native Blood UI.
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let pal = if s.dark_mode { viz.Palette.dark() } else { viz.Palette.light() }
+    let theme: ui.tokens.Theme = if s.dark_mode { .Dark } else { .Light }
+
+    let root_st = v.style(ui.Style { bg: .Some(ui_col(pal.bg_base)) })
+    let side_st = v.style(ui.Style {
+        bg: .Some(ui_col(pal.bg_sunken)),
+        pad: ui.Insets { top: 38.0, right: 14.0, bottom: 14.0, left: 14.0 },
+    })
+
+    v.stack("app_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Global keyboard shortcuts (Cmd+K command palette, Cmd+1..5 tabs, Cmd+O import)
+        if !s.palette_open && !s.drilldown_open && s.tab != .Settings {
+            v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true }, .UndoAction)
+            v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, .RedoAction)
+            v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .SubmitPrompt)
+        }
+        v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .TogglePalette)
+        v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, .OpenImportDialog)
+        v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { cmd: true }, .SelectTab(.Explore))
+        v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { cmd: true }, .SelectTab(.DataTable))
+        v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { cmd: true }, .SelectTab(.Dashboard))
+        v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods { cmd: true }, .SelectTab(.Experiments))
+        v.key(ui.KeyIn.Char { ch: 53u32 }, ui.Mods { cmd: true }, .SelectTab(.Settings))
+
+
+        v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // 1. LEFT SIDEBAR
+            v.col("sidebar", ui.Box { w: .Fixed { pt: 222.0 }, h: .Fill, gap: 16.0, style: side_st }) { mut v =>
+                draw_sidebar(s, mut v, pal, theme)
+            }
+
+            // 2. MAIN WORKSPACE COLUMN
+            v.col("main_area", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_top_bar(s, mut v, pal, theme)
+
+                // Active view body
+                v.scroll("body_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(28.0, 14.0), gap: 22.0 }) { mut v =>
+                    match s.tab {
+                        .Explore => draw_explore_view(s, mut v, pal, theme)
+                        .DataTable => draw_table_view(s, mut v, pal, theme)
+                        .Dashboard => draw_dashboard_view(s, mut v, pal, theme)
+                        .Experiments => draw_experiments_view(s, mut v, pal, theme)
+                        .Settings => draw_settings_view(s, mut v, pal, theme)
+                    }
+                }
+
+                if s.tab != .Settings {
+                    draw_composer(s, mut v, pal, theme)
+                }
+                draw_status_bar(s, mut v, pal)
+            }
+        }
+
+        // 3. COMMAND PALETTE MODAL OVERLAY (Cmd+K)
+        if s.palette_open {
+            draw_palette_overlay(s, mut v, pal, theme)
+        }
+
+        // 4. SOURCE-ROW DRILL-DOWN MODAL OVERLAY
+        if s.drilldown_open {
+            draw_drilldown_overlay(s, mut v, pal, theme)
+        }
+    }
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let sec_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.row("brand", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        draw_tracer_logo(mut v, 32.0)
+        draw_wordmark(mut v, ui_col(pal.text_primary))
+    }
+    ui.kit.button(mut v, "new_analysis", "+ New analysis", ui.kit.ButtonStyle { kind: .Secondary, fill: true }, theme, .NewAnalysis)
+    ui.kit.button(mut v, "dashboard", "Dashboard", ui.kit.ButtonStyle { kind: if s.tab == .Dashboard { .Secondary } else { .Ghost }, fill: true }, theme, .SelectTab(.Dashboard))
+    v.scroll("library", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        // Datasets Section
+        v.row("ds_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.text("lbl", "Datasets", sec_st)
+            v.space()
+            ui.kit.button(mut v, "import_btn", "+ Import", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .OpenImportDialog)
+            if s.datasets.len() >= 2 {
+                ui.kit.button(mut v, "join_btn", "Join", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .ToggleCombine)
+            }
+        }
+
+        if s.datasets.is_empty() {
+            v.text("no_ds", "No datasets", sec_st)
+        } else {
+            for i in 0..s.datasets.len() {
+                let ds = s.datasets[i]
+                let selected = match s.active_idx { .Some(ai) => ai == i, .None => false }
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if selected { ui_col(pal.bg_selected) } else { ui.Color.clear() }),
+                    hover_bg: .Some(ui_col(pal.bg_elevated)),
+                    radius: 7.0,
+                    pad: ui.Insets.xy(10.0, 7.0),
+                    color: .Some(ui_col(pal.text_primary)),
+                    font: ui.Font.sized(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                })
+                let label = ds.name.clone()
+                v.button_box("ds_item_${i}", label, .Fill, .Hug, row_st, .SelectDataset(i))
+            }
+        }
+
+        if s.combine_open && s.active_meta() is .Some(left) {
+            for i in 0..s.datasets.len() {
+                if s.active_idx == .Some(i) { continue }
+                let other = s.datasets[i]
+                v.text("with_${i}", "With ${other.name}", sec_st)
+                for key in shared_keys(left, other) {
+                    ui.kit.button(mut v, "join_${i}_${key}", "Join on ${key}", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .Combine { right: i, key: key.clone(), union_rows: false })
+                }
+                ui.kit.button(mut v, "append_${i}", "Append rows", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .Combine { right: i, key: "", union_rows: true })
+            }
+        }
+        v.text("analyses_hdr", "Analyses", sec_st)
+        for i in 0..s.analyses.len() {
+            let analysis = s.analyses[i]
+            let label = if analysis.title.len() > 28 { "${analysis.title[0..analysis.title.floor_char_boundary(25)]}…" } else { analysis.title.clone() }
+            ui.kit.button(mut v, "analysis_${i}", label, ui.kit.ButtonStyle { kind: if s.analysis_idx == .Some(i) { .Secondary } else { .Ghost }, size: .Sm, fill: true }, theme, .OpenAnalysis(i))
+        }
+
+    }
+    ui.kit.button(mut v, "demo_btn", "Open sample data", ui.kit.ButtonStyle { kind: .Ghost, fill: true }, theme, .LoadGapminderDemo)
+    ui.kit.button(mut v, "settings", "Settings", ui.kit.ButtonStyle { kind: if s.tab == .Settings { .Secondary } else { .Ghost }, fill: true }, theme, .SelectTab(.Settings))
+    v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        ui.kit.button(mut v, "cmdk", "Commands  ⌘K", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .TogglePalette)
+        v.space()
+        ui.kit.button(mut v, "theme", if s.dark_mode { "Light" } else { "Dark" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .ToggleTheme)
+    }
+}
+
+priv fn draw_top_bar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let meta = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let title = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, pad: ui.Insets.xy(28.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
+        if s.active_meta() is .Some(m) {
+            v.text("file", if m.name.len() > 32 { "${m.name[0..m.name.floor_char_boundary(29)]}…" } else { m.name.clone() }, title)
+            if v.width() > 1100.0 { v.text("shape", "/    ${m.row_count} rows   ·   ${m.columns.len()} columns", meta) }
+            v.space()
+            ui.kit.button(mut v, "undo_action", "Undo", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .UndoAction)
+            ui.kit.button(mut v, "redo_action", "Redo", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .RedoAction)
+            ui.kit.button(mut v, "analyze", "Analyze", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .SelectTab(.Experiments))
+            ui.kit.button(mut v, "canvas", if s.tab == .Explore { "Data table" } else { "Explore" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, if s.tab == .Explore { Msg.SelectTab(.DataTable) } else { Msg.SelectTab(.Explore) })
+            ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost }, theme, .RefreshActiveDataset)
+        }
+    }
+}
+
+priv fn draw_composer(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.col("prompt_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(28.0, 6.0) }) { mut v =>
+        let answer_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+        if !s.turns.is_empty() {
+            ui.kit.button(mut v, "chat_toggle", if s.chat_open { "Hide conversation" } else { "Conversation (${s.turns.len()})" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .ToggleChat)
+            if s.chat_open {
+                let height: f32 = if s.turns.len() == 1 { 72.0 } else { 136.0 }
+                v.scroll("conversation_${s.turns.len()}", ui.Box { w: .Fill, h: .Fixed { pt: height }, gap: 12.0 }) { mut v =>
+                    for n in 0..s.turns.len() {
+                        let i = s.turns.len() - n - 1
+                        let turn = s.turns[i]
+                        v.col("turn_${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.text("question", "You   /   ${turn.prompt}", sub_st)
+                            v.text("answer", turn.answer, answer_st)
+                            v.text("source", "Tracer   ·   ${turn.backend}", sub_st)
+                        }
+                    }
+                }
+            }
+        } else if s.active_meta() is .Some(m) && !m.suggestions.is_empty() {
+            v.row("suggestions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for i in 0..m.suggestions.len() {
+                    if i >= 2 { break }
+                    ui.kit.button(mut v, "suggest_${i}", m.suggestions[i], ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .ApplySuggestion(m.suggestions[i].clone()))
+                }
+            }
+        }
+        v.row("prompt_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.col("prompt_in", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                ui.kit.field(mut v, "nlq_input", "Ask about this dataset…", s.prompt_field, theme, |move c| Msg.PromptChanged(move c))
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitPrompt)
+            }
+            ui.kit.button(mut v, "ask_btn", "Ask  ⌘↵", ui.kit.ButtonStyle { kind: .Secondary }, theme, .SubmitPrompt)
+        }
+    }
+
+}
+
+priv fn draw_explore_view(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let h_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let mono_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
+
+    // 2. Empty state if no dataset loaded
+    let .Some(meta) = s.active_meta() else {
+        v.col("empty_card", ui.Box { w: .Fill, h: .Fixed { pt: 320.0 }, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
+            draw_tracer_logo(mut v, 56.0)
+            v.text("e_title", "Open a dataset", h_st)
+            v.text("e_sub", "CSV, TSV, Excel, JSON or Parquet", sub_st)
+            v.row("e_btns", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+                ui.kit.button(mut v, "e_imp", "Import Dataset", ui.kit.ButtonStyle { kind: .Secondary, size: .Lg }, theme, .OpenImportDialog)
+                ui.kit.button(mut v, "e_demo", "Load Gapminder Demo", ui.kit.ButtonStyle { kind: .Secondary, size: .Lg }, theme, .LoadGapminderDemo)
+            }
+        }
+        return
+    }
+    let _ = meta
+
+    let plot_width = v.width() - 288.0
+    // 4. Main Interactive Metal GPU Chart Card
+    if s.current_chart is .Some(ch) {
+        v.col("chart_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            v.row("ch_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.col("ch_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("title", ch.title, h_st)
+                    v.text("meta", "${ch.points.len()} groups · ${ch.total_matched_rows} matched rows", sub_st)
+                }
+                ui.kit.button(mut v, "pin_btn", "Pin to dashboard", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .PinCurrentChart)
+                ui.kit.button(mut v, "tools", if s.chart_tools { "Done" } else { "Edit, filter & export" }, ui.kit.ButtonStyle { kind: .Secondary }, theme, .ToggleChartTools)
+                ui.kit.button(mut v, "query", "SQL", ui.kit.ButtonStyle { kind: .Ghost }, theme, .ToggleQuery)
+            }
+            // Chart controls
+            if s.chart_tools && s.current_query is .Some(q) {
+                v.row("controls", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.button(mut v, "ct_bar", "Bar", ui.kit.ButtonStyle { kind: if q.chart_type == .Bar { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetChartType(.Bar))
+                    ui.kit.button(mut v, "ct_line", "Line", ui.kit.ButtonStyle { kind: if q.chart_type == .Line { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetChartType(.Line))
+                    ui.kit.button(mut v, "ct_area", "Area", ui.kit.ButtonStyle { kind: if q.chart_type == .Area { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetChartType(.Area))
+                    ui.kit.button(mut v, "ct_pie", "Pie", ui.kit.ButtonStyle { kind: if q.chart_type == .Pie { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetChartType(.Pie))
+                    ui.kit.button(mut v, "ct_scat", "Scatter", ui.kit.ButtonStyle { kind: if q.chart_type == .Scatter { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetChartType(.Scatter))
+                    v.space()
+                        ui.kit.button(mut v, "svg_btn", "SVG", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .ExportSvg)
+                        ui.kit.button(mut v, "png_btn", "PNG", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .ExportPng)
+                        ui.kit.button(mut v, "pdf_btn", "PDF", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .ExportPdf)
+                        ui.kit.button(mut v, "csv_btn", "CSV", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .ExportCsv)
+                }
+                v.row("axes", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let x_lbl = if q.x_axis_key.is_empty() { "X: Overall" } else { "X: ${q.x_axis_key}" }
+                    let y_lbl = if q.y_axis_keys.len() > 0 { "Y: ${q.y_axis_keys[0]}" } else { "Y: Rows" }
+                    ui.kit.button(mut v, "cyc_x", x_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CycleXAxis)
+                    ui.kit.button(mut v, "cyc_y", y_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CycleYAxis)
+                    ui.kit.button(mut v, "agg_sum", "Sum", ui.kit.ButtonStyle { kind: if q.aggregation == .Sum { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetAggregation(.Sum))
+                    ui.kit.button(mut v, "agg_mean", "Avg", ui.kit.ButtonStyle { kind: if q.aggregation == .Mean { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetAggregation(.Mean))
+                    ui.kit.button(mut v, "agg_cnt", "Count", ui.kit.ButtonStyle { kind: if q.aggregation == .Count { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetAggregation(.Count))
+                    ui.kit.button(mut v, "sort_btn", if q.sort_by == .Value { "Sort by value" } else { "Sort by label" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .ToggleSortBy)
+                    ui.kit.button(mut v, "lim_btn", "Top ${q.limit}", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .CycleLimit)
+                    if !s.active_filters.is_empty() {
+                        ui.kit.button(mut v, "clr_f", "Clear Filters (${s.active_filters.len()})", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, .ClearFilters)
+                    }
+                }
+            }
+
+            draw_gpu_chart(mut v, "main_chart", ch.clone(), plot_width, 308.0, s.dark_mode, s.hover_point, true)
+
+            if !s.last_explanation.is_empty() {
+                v.text("exp_note", s.last_explanation, sub_st)
+            }
+            if s.show_query { v.text("sql_cite", ch.sql_executed, mono_st) }
+        }
+    }
+
+    if s.chart_tools || !s.active_filters.is_empty() {
+        v.row("filter_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.col("filter_input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                ui.kit.field(mut v, "filter", "column = value or column != value", s.filter_field, theme, |move c| Msg.FilterChanged(move c))
+            }
+            ui.kit.button(mut v, "apply_filter", "Apply filter", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .ApplyFilter)
+            ui.kit.button(mut v, "clear_filters", "Clear filters", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .ClearFilters)
+        }
+    }
+    for i in 0..s.active_filters.len() {
+        let f = s.active_filters[i]
+        let op = match f.op {
+            .Eq => "="
+            .Neq => "≠"
+            .Gt => ">"
+            .Gte => "≥"
+            .Lt => "<"
+            .Lte => "≤"
+            .Contains => "contains"
+            .InValues => "in"
+            .Range => "between"
+        }
+        v.text("applied_${i}", "Filter   ·   ${f.column} ${op} ${f.value}", sub_st)
+    }
+    v.text("insights_title", if s.active_filters.is_empty() { "Insights" } else { "Insights · full dataset" }, h_st)
+    if s.insights.is_empty() {
+        v.text("no_insights", "No insights for this dataset yet.", sub_st)
+    } else {
+        for i in 0..s.insights.len() {
+            let ins = s.insights[i]
+            let row_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 4.0) })
+            v.col("ins_${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st }) { mut v =>
+                v.row("finding", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("t", ins.title, sub_st)
+                    v.space()
+                    ui.kit.button(mut v, "inspect", "Inspect →", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .InspectInsight(i))
+                }
+                v.text("d", ins.detail, sub_st)
+                if s.show_query { v.text("c", ins.citation, mono_st) }
+            }
+        }
+    }
+    v.row("details", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        v.text("rows_title", "Source rows", h_st)
+        v.space()
+        ui.kit.button(mut v, "view_table", "Open table →", ui.kit.ButtonStyle { kind: .Ghost }, theme, .SelectTab(.DataTable))
+    }
+    if s.drilldown_page is .Some(page) {
+        draw_rows(mut v, page, 4, pal)
+    } else if s.table_page is .Some(page) {
+        draw_rows(mut v, page, 4, pal)
+    }
+
+}
+
+priv fn draw_table_view(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let h_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let cell_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO) })
+
+    let .Some(meta) = s.active_meta() else {
+        v.text("empty_t", "Import a dataset to inspect its virtualized table and schema.", sub_st)
+        return
+    }
+
+    // 1. Reversible Data Cleaning & Calculated Column Toolbar
+    v.col("clean_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        v.row("clean_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("c_hdr", "Data table", h_st)
+            v.space()
+            ui.kit.button(mut v, "c_dedup", "Deduplicate (${meta.health.duplicate_rows})", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CleanDropDuplicates)
+            ui.kit.button(mut v, "c_nulls", "Drop nulls", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CleanDropNulls)
+            ui.kit.button(mut v, "c_trim", "Trim text", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CleanTrimText)
+            ui.kit.button(mut v, "c_exp", "Export CSV", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .ExportCsv)
+        }
+        v.row("calc_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.col("cn", ui.Box { w: .Fixed { pt: 180.0 }, h: .Hug }) { mut v =>
+                ui.kit.field(mut v, "calc_name", "New column name", s.calc_name_field, theme, |move c| Msg.CalcNameChanged(move c))
+            }
+            v.col("ce", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                ui.kit.field(mut v, "calc_expr", "DuckDB SQL expression (e.g. gdp_percap * pop)", s.calc_expr_field, theme, |move c| Msg.CalcExprChanged(move c))
+            }
+            ui.kit.button(mut v, "add_calc", "+ Calculated Column", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, theme, .ApplyCalcColumn)
+        }
+    }
+
+    // 2. Virtualized / Paginated Data Table
+    if s.table_page is .Some(pg) {
+        v.col("tbl_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            let end_row = if pg.offset + pg.rows.len() > pg.total_rows { pg.total_rows } else { pg.offset + pg.rows.len() }
+            v.row("pg_bar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("pg_info", "Rows ${pg.offset + 1}–${end_row} of ${pg.total_rows}", sub_st)
+                v.space()
+                ui.kit.button(mut v, "pg_prev", "← Prev", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: pg.offset == 0 }, theme, .TablePrevPage)
+                ui.kit.button(mut v, "pg_next", "Next →", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: end_row >= pg.total_rows }, theme, .TableNextPage)
+            }
+
+            // Column headers (click to sort, exact 118pt alignment with cells)
+            let max_cols = if pg.columns.len() > 8 { 8u64 } else { pg.columns.len() }
+            let hdr_bg = v.style(ui.Style { bg: .Some(ui_col(pal.bg_elevated)), radius: 6.0, pad: ui.Insets.xy(8.0, 6.0) })
+            v.row("tbl_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: hdr_bg }) { mut v =>
+                for c in 0..max_cols {
+                    let cn = pg.columns[c]
+                    let arrow = if s.table_sort_col == cn { if s.table_sort_desc { " ↓" } else { " ↑" } } else { "" }
+                    v.col("th_${c}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        ui.kit.button(mut v, "sort_${c}", "${cn}${arrow}", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .TableSortBy(cn.clone()))
+                    }
+                }
+            }
+
+            // Rows
+            for r in 0..pg.rows.len() {
+                let row = pg.rows[r]
+                let row_bg = if r % 2 == 0 { ui_col(pal.bg_sunken) } else { ui_col(pal.bg_surface) }
+                let rst = v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(8.0, 5.0), radius: 4.0 })
+                v.row("tr_${r}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: rst }) { mut v =>
+                    for c in 0..max_cols {
+                        let raw = if c < row.len() { row[c] } else { "" }
+                        let txt = if raw.len() > 18 { "${raw[0..raw.floor_char_boundary(16)]}.." } else { raw }
+                        v.col("td_${r}_${c}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.text("v", txt, cell_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_dashboard_view(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let h_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+
+    v.row("dash_bar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        v.text("d_title", "${s.dashboard.name} (${s.dashboard.widgets.len()} widgets)", h_st)
+        v.space()
+        if s.analysis_idx is .Some(_) {
+            ui.kit.button(mut v, "history_dash", "Use analysis views", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .BuildFromHistory)
+        }
+        ui.kit.button(mut v, "auto_dash", "Generate dashboard", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .AutoGenerateDashboard)
+        ui.kit.button(mut v, "dash_pdf", "Export PDF", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .ExportPdf)
+    }
+
+    if s.dash_cards.is_empty() {
+        v.col("dash_empty", ui.Box { w: .Fill, h: .Fixed { pt: 260.0 }, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+            v.text("de1", "No charts pinned to your dashboard yet.", h_st)
+            v.text("de2", "Click 'Generate dashboard' or pin any chart from Explore.", sub_st)
+            ui.kit.button(mut v, "de_btn", "Generate dashboard", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, theme, .AutoGenerateDashboard)
+        }
+        return
+    }
+
+    // 2-column responsive GPU dashboard grid
+    let i: u64 = 0
+    while i < s.dash_cards.len() {
+        v.row("drow_${i}", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+            draw_dash_widget_card(s, mut v, i, pal, theme)
+            if i + 1 < s.dash_cards.len() {
+                draw_dash_widget_card(s, mut v, i + 1, pal, theme)
+            }
+        }
+        i += 2
+    }
+}
+
+priv fn draw_dash_widget_card(s: AppState, mut v: ui.View<Msg>, card_i: u64, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let panel_width = (v.width() - 306.0) / 2.0
+    let card = s.dash_cards[card_i]
+    let h_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+
+    v.col("dw_${card_i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("dwh_${card_i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("t", card.result.title, h_st)
+            v.space()
+            ui.kit.button(mut v, "dw_open_${card_i}", "Explore", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .OpenWidgetInExplore(card.widget_idx))
+            if card.widget_idx > 0 {
+                ui.kit.button(mut v, "dw_mv_${card_i}", "←", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .SwapWidgetLeft(card.widget_idx))
+            }
+            ui.kit.button(mut v, "dw_rm_${card_i}", "×", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, .RemoveWidget(card.widget_idx))
+        }
+        draw_gpu_chart(mut v, "dchart_${card_i}", card.result.clone(), panel_width, 225.0, s.dark_mode, .None, false)
+    }
+}
+
+priv fn draw_experiments_view(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let h_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let mono_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(14.0, ui.FACE_TABULAR_MONO) })
+    let warn_st = v.style(ui.Style { color: .Some(ui_col(pal.warn)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+
+    // 1. Native Blood Statistical Suite + Sandboxed Python Launchers
+    v.col("exp_launch", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        v.text("ex_h", "Experiments", h_st)
+        v.text("ex_s", "Run a statistical method or sandboxed Python.", sub_st)
+        v.row("ex_btns", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            ui.kit.button(mut v, "ex_ols", "Linear regression", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .RunOlsRegression)
+            ui.kit.button(mut v, "ex_tt", "Welch's t-Test", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .RunWelchTTest)
+            ui.kit.button(mut v, "ex_km", "K-means", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .RunKMeansCluster)
+            ui.kit.button(mut v, "ex_fc", "Holt Forecast", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .RunHoltForecast)
+            ui.kit.button(mut v, "ex_mc", "Monte Carlo (1k)", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .RunMonteCarlo)
+        }
+        v.row("py_row", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+            v.col("py_in", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                ui.kit.field(mut v, "py_code", "Python code (active.csv is read-only)", s.py_code_field, theme, |move c| Msg.PyCodeChanged(move c))
+            }
+            ui.kit.button(mut v, "ex_py", "Run Python", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, theme, .RunSandboxedPython)
+        }
+    }
+
+    // 2. Reproducible Analytical Notebook Trail
+    if s.notebook.cells.is_empty() {
+        v.col("nb_empty", ui.Box { w: .Fill, h: .Fixed { pt: 180.0 }, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+            v.text("nbe1", "No experiments executed yet.", h_st)
+            v.text("nbe2", "Run a method to record results here.", sub_st)
+        }
+        return
+    }
+
+    let k: u64 = s.notebook.cells.len()
+    while k > 0 {
+        k -= 1
+        let cell = s.notebook.cells[k]
+        let code_bg = v.style(ui.Style { bg: .Some(ui_col(pal.bg_sunken)), radius: 8.0, pad: ui.Insets.all(10.0) })
+        v.col("cell_${k}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("ch_${k}", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("t", "${cell.prompt}", h_st)
+                v.space()
+                v.text("eng", "[${cell.engine_used} · ${cell.status}]", sub_st)
+            }
+            v.text("meth", "Methodology: ${cell.methodology}", sub_st)
+            v.col("code_${k}", ui.Box { w: .Fill, h: .Hug, style: code_bg }) { mut v =>
+                v.text("c", cell.code, mono_st)
+            }
+            v.text("out", "Result: ${cell.output_text}", mono_st)
+            v.text("conc", cell.conclusion, sub_st)
+            v.text("cav", "Caveat: ${cell.caveat}", warn_st)
+        }
+    }
+}
+
+priv fn draw_settings_view(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let h_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let mono_st = v.style(ui.Style { color: .Some(ui_col(pal.accent)), font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO) })
+
+    // 1. Privacy & Bring-Your-Own-Key (OS Keychain)
+    v.col("sec_card", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        v.text("sh", "Privacy & API key", h_st)
+        v.text("ss", "OpenAI receives your question, recent online prompts, schema statistics and chart settings. Samples are optional.", sub_st)
+        ui.kit.switch(mut v, "ai_toggle", "Enable OpenAI", s.ai_config.enabled, .ToggleAiEnabled, theme)
+        ui.kit.switch(mut v, "samp_toggle", "Include sample values in schema prompts", s.ai_config.send_sample_rows, .ToggleSendSamples, theme)
+
+        v.row("key_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            v.col("kf", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                ui.kit.field(mut v, "api_key_in", if s.api_key_saved { "API key saved; paste a replacement" } else { "OpenAI API key" }, s.api_key_field, theme, |move c| Msg.ApiKeyInputChanged(move c))
+            }
+            ui.kit.button(mut v, "save_key", "Save to Keychain", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, theme, .SaveApiKeyToKeychain)
+            if s.api_key_saved {
+                ui.kit.button(mut v, "del_key", "Delete Key", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, theme, .DeleteApiKeyFromKeychain)
+            }
+        }
+    }
+
+    // 2. Model Tier & Pricing Selection
+    v.col("mdl_card", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        v.text("mh", "Model", h_st)
+        v.text("ms", "Choose a Responses model. Decisions uses gpt-6-luna.", sub_st)
+        v.row("tiers", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            ui.kit.button(mut v, "t_luna", "gpt-6-luna ($0.10/$0.50)", ui.kit.ButtonStyle { kind: if s.ai_config.responses_tier == .Luna { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetModelTier(.Luna))
+            ui.kit.button(mut v, "t_sol", "gpt-6-sol ($2/$10)", ui.kit.ButtonStyle { kind: if s.ai_config.responses_tier == .Sol { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetModelTier(.Sol))
+            ui.kit.button(mut v, "t_astra", "gpt-6-astra ($10/$50)", ui.kit.ButtonStyle { kind: if s.ai_config.responses_tier == .Astra { .Secondary } else { .Ghost }, size: .Sm }, theme, .SetModelTier(.Astra))
+        }
+        v.text("mp", ai.model_pricing_summary(s.ai_config.responses_tier), mono_st)
+    }
+
+    // 3. Sandbox Permissions & Outbound Payload Audit Log
+    v.col("aud_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        v.text("ah", "Sandbox & AI activity (${s.audit_log.len()} calls)", h_st)
+        ui.kit.switch(mut v, "sb_net", "Allow network in Python sandbox", s.sandbox_policy.allow_network, .ToggleSandboxNetwork, theme)
+        if s.audit_log.is_empty() {
+            v.text("aud_0", "No AI calls this session.", sub_st)
+        } else {
+            for i in 0..s.audit_log.len() {
+                let a = s.audit_log[i]
+                v.text("aud_${i}", "${a.endpoint} [${a.model}] ${a.request_bytes}B -> HTTP ${a.status}: ${a.summary}", mono_st)
+            }
+        }
+    }
+}
+
+
+priv fn draw_status_bar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui_col(pal.bg_sunken)),
+        pad: ui.Insets.xy(16.0, 6.0),
+        border_w: 1.0,
+        border: .Some(ui_col(pal.border)),
+    })
+    let txt_col = if s.status_is_error { ui_col(pal.danger) } else { ui_col(pal.text_muted) }
+    let tst = v.style(ui.Style { color: .Some(txt_col), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
+    v.row("status_bar", ui.Box { w: .Fill, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("st_msg", s.status_msg, tst)
+        v.space()
+        v.text("st_rt", if s.ai_config.enabled && s.api_key_saved { "OpenAI enabled" } else { "Local only" }, tst)
+    }
+}
+
+priv fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let scrim = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.55)),
+        overlay: true,
+        blocks_input: true,
+    })
+    let modal = v.style(ui.Style {
+        bg: .Some(ui_col(pal.bg_surface)),
+        border_w: 1.0,
+        border: .Some(ui_col(pal.border)),
+        radius: 14.0,
+        pad: ui.Insets.all(16.0),
+    })
+    let h_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+
+    let all_items = palette_labels()
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let ranked = matcher.rank_lines(s.palette_field.value, all_items, 8, .Fuzzy)
+
+    v.col("pal_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .TogglePalette)
+        v.col("pal_box", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 10.0, style: modal }) { mut v =>
+            v.row("pal_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("pt", "Commands", h_st)
+                v.space()
+                ui.kit.button(mut v, "pal_x", "Esc", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .TogglePalette)
+            }
+            ui.kit.field(mut v, "pal_in", "Type a command (e.g. regression, dashboard, pdf, theme)...", s.palette_field, theme, |move c| Msg.PaletteQueryChanged(move c))
+            for r in ranked {
+                let lbl = all_items[r.index]
+                ui.kit.button(mut v, "pal_act_${r.index}", lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Md, fill: true }, theme, .RunPaletteAction(r.index))
+            }
+        }
+    }
+}
+
+priv fn draw_drilldown_overlay(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+    let scrim = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.58)),
+        overlay: true,
+        blocks_input: true,
+    })
+    let modal = v.style(ui.Style {
+        bg: .Some(ui_col(pal.bg_surface)),
+        border_w: 1.0,
+        border: .Some(ui_col(pal.border)),
+        radius: 14.0,
+        pad: ui.Insets.all(16.0),
+    })
+    let h_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+
+    v.col("dd_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseDrilldown)
+        v.col("dd_box", ui.Box { w: .Fixed { pt: 780.0 }, h: .Fixed { pt: 460.0 }, gap: 10.0, style: modal }) { mut v =>
+            v.row("dd_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("dt", s.drilldown_title, h_st)
+                v.space()
+                ui.kit.button(mut v, "dd_close", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CloseDrilldown)
+            }
+            if s.drilldown_page is .Some(pg) {
+                v.scroll("dd_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                    if pg.columns.len() <= 6 {
+                        draw_rows(mut v, pg, pg.rows.len(), pal)
+                    } else {
+                        for r in 0..pg.rows.len() {
+                            let row = pg.rows[r]
+                            v.text("record_${r}", "Row ${r + 1}", h_st)
+                            for c in 0..pg.columns.len() {
+                                if c < row.len() {
+                                    v.text("field_${r}_${c}", "${pg.columns[c]}    ${row[c]}", h_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rows(mut v: ui.View<Msg>, page: engine.RowPage, limit: u64, pal: viz.Palette) {
+    let head = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let cell = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO) })
+    let count = if page.rows.len() > limit { limit } else { page.rows.len() }
+    let cols = if page.columns.len() > 6 { 6u64 } else { page.columns.len() }
+    v.col("preview", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { mut v =>
+        for i in 0..=count {
+            v.row("record_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                for c in 0..cols {
+                    let value = if i == 0 { page.columns[c] } else if c < page.rows[i - 1].len() { page.rows[i - 1][c] } else { "" }
+                    v.col("column_${c}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        v.text("value", value, if i == 0 { head } else { cell })
+                    }
+                }
+            }
+            if i < count {
+                let rule = v.style(ui.Style { bg: .Some(ui_col(pal.border)) })
+                v.row("rule_${i}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule }) { mut v => }
+            }
+        }
+    }
+}

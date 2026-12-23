@@ -1,0 +1,268 @@
+namespace viz
+
+/// Computed plot frame margins and scaled axis bounds shared by GPU rendering and SVG/PNG/PDF exports.
+@derive(Copy)
+pub struct PlotFrame {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub y_min: f64
+    pub y_max: f64
+}
+
+@derive(Copy)
+pub struct BarGeom {
+    pub point_idx: u64
+    pub series_idx: u64
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub value: f64
+}
+
+@derive(Copy)
+pub struct LinePointGeom {
+    pub point_idx: u64
+    pub series_idx: u64
+    pub cx: f32
+    pub cy: f32
+    pub value: f64
+}
+
+@derive(Copy)
+pub struct PieSliceGeom {
+    pub point_idx: u64
+    pub start_rad: f32
+    pub end_rad: f32
+    pub fraction: f64
+    pub value: f64
+}
+
+@derive(std.Json)
+pub struct DashboardWidget {
+    pub id: str
+    pub title: str
+    pub query: engine.AggregateQuery
+    pub col: u64 = 0        // 0..12 grid columns
+    pub row: u64 = 0        // grid row
+    pub col_span: u64 = 6   // 3..12 width
+    pub row_span: u64 = 1   // 1..3 height
+    pub annotation: str = ""
+}
+
+@derive(std.Json)
+pub struct DashboardLayout {
+    pub id: str = "default"
+    pub name: str = "Tracer Dashboard"
+    pub widgets: Vec<DashboardWidget> = []
+}
+
+/// Compute nice Y bounds and plot rectangle for a chart result.
+pub fn compute_plot_frame(res: engine.AggregateResult, total_w: f32, total_h: f32) -> PlotFrame {
+    let left: f32 = 64.0
+    let right: f32 = 20.0
+    let top: f32 = 24.0
+    let bottom: f32 = 46.0
+    let pw = if total_w > left + right + 40.0 { total_w - left - right } else { 40.0 }
+    let ph = if total_h > top + bottom + 40.0 { total_h - top - bottom } else { 40.0 }
+
+    let y_min = 0.0
+    let y_max = 1.0
+    let has_any = false
+    for p in res.points {
+        for v in p.values {
+            if !has_any {
+                y_min = if v < 0.0 { v } else { 0.0 }
+                y_max = if v > 0.0 { v } else { 1.0 }
+                has_any = true
+            } else {
+                if v < y_min { y_min = v }
+                if v > y_max { y_max = v }
+            }
+        }
+    }
+    if y_max <= y_min { y_max = y_min + 1.0 }
+    // Add 10% headroom above max value
+    y_max = y_max + (y_max - y_min) * 0.10
+
+    PlotFrame { x: left, y: top, w: pw, h: ph, y_min, y_max }
+}
+
+/// Map a data value to vertical pixel coordinate inside a PlotFrame.
+pub fn value_to_y(pf: PlotFrame, v: f64) -> f32 {
+    let span = pf.y_max - pf.y_min
+    let norm = if span > 0.0 { (v - pf.y_min) / span } else { 0.0 }
+    let clamped = if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+    pf.y + pf.h * (1.0 - clamped.to_f32())
+}
+
+/// Compute bar rectangles for Bar / Histogram / Overall charts (supports multi-series grouped bars).
+pub fn compute_bars(res: engine.AggregateResult, pf: PlotFrame) -> Vec<BarGeom> {
+    let out: Vec<BarGeom> = []
+    let n_pts = res.points.len()
+    if n_pts == 0 { return move out }
+    let n_series: u64 = if res.points[0].values.len() == 0 { 1 } else { res.points[0].values.len() }
+    let slot_w = pf.w / n_pts.to_f32()
+    let pad = slot_w * 0.14
+    let usable = if slot_w > pad * 2.0 { slot_w - pad * 2.0 } else { slot_w }
+    let bar_w = usable / n_series.to_f32()
+    let clamped_bw = if bar_w > 72.0 { 72.0 } else if bar_w < 3.0 { 3.0 } else { bar_w }
+    let base_y = value_to_y(pf, 0.0)
+
+    for i in 0..n_pts {
+        let p = res.points[i]
+        let group_w = clamped_bw * n_series.to_f32()
+        let gx = pf.x + i.to_f32() * slot_w + (slot_w - group_w) * 0.5
+        for s in 0..n_series {
+            let v = if s < p.values.len() { p.values[s] } else { 0.0 }
+            let vy = value_to_y(pf, v)
+            let top_y = if vy < base_y { vy } else { base_y }
+            let bh = if vy < base_y { base_y - vy } else { vy - base_y }
+            let eff_h = if bh < 2.0 { 2.0 } else { bh }
+            out.push(BarGeom {
+                point_idx: i,
+                series_idx: s,
+                x: gx + s.to_f32() * clamped_bw,
+                y: top_y,
+                w: if clamped_bw > 2.0 { clamped_bw - 1.5 } else { clamped_bw },
+                h: eff_h,
+                value: v,
+            })
+        }
+    }
+    move out
+}
+
+/// Compute line / area / scatter point coordinates.
+pub fn compute_line_points(res: engine.AggregateResult, pf: PlotFrame) -> Vec<LinePointGeom> {
+    let out: Vec<LinePointGeom> = []
+    let n_pts = res.points.len()
+    if n_pts == 0 { return move out }
+    let n_series: u64 = if res.points[0].values.len() == 0 { 1 } else { res.points[0].values.len() }
+    for i in 0..n_pts {
+        let p = res.points[i]
+        let cx = if n_pts == 1 {
+            pf.x + pf.w * 0.5
+        } else {
+            pf.x + (i.to_f32() / (n_pts - 1).to_f32()) * pf.w
+        }
+        for s in 0..n_series {
+            let v = if s < p.values.len() { p.values[s] } else { 0.0 }
+            out.push(LinePointGeom {
+                point_idx: i,
+                series_idx: s,
+                cx,
+                cy: value_to_y(pf, v),
+                value: v,
+            })
+        }
+    }
+    move out
+}
+
+/// Compute pie / donut slice angles (in radians, 0..2*PI).
+pub fn compute_pie_slices(res: engine.AggregateResult) -> Vec<PieSliceGeom> {
+    let out: Vec<PieSliceGeom> = []
+    let total = 0.0
+    for p in res.points {
+        if p.values.len() > 0 && p.values[0] > 0.0 { total += p.values[0] }
+    }
+    if total <= 0.0 { return move out }
+    let tau: f32 = 6.28318530718
+    let cursor: f32 = -1.57079632679 // start at 12 o'clock
+    for i in 0..res.points.len() {
+        let v = if res.points[i].values.len() > 0 && res.points[i].values[0] > 0.0 { res.points[i].values[0] } else { 0.0 }
+        let frac = v / total
+        let sweep = frac.to_f32() * tau
+        out.push(PieSliceGeom {
+            point_idx: i,
+            start_rad: cursor,
+            end_rad: cursor + sweep,
+            fraction: frac,
+            value: v,
+        })
+        cursor += sweep
+    }
+    move out
+}
+
+/// Hit-test a pointer coordinate (px, py) against a chart's data points for tooltips and click-to-drill-down.
+pub fn hit_test_chart(res: engine.AggregateResult, pf: PlotFrame, px: f32, py: f32) -> Option<u64> {
+    if res.points.is_empty() { return .None }
+    if px < pf.x || px > pf.x + pf.w || py < pf.y || py > pf.y + pf.h {
+        return .None
+    }
+    let rel_x = (px - pf.x) / pf.w
+    let n = res.points.len()
+    let idx = (rel_x * n.to_f32()).to_u64()
+    if idx >= n { .Some(n - 1) } else { .Some(idx) }
+}
+
+/// Automatically recommend the best chart type based on column roles and cardinality.
+pub fn recommend_chart_type(meta: engine.DatasetMeta, x_key: str, y_count: u64) -> engine.ChartType {
+    if x_key.is_empty() { return .Bar }
+    for c in meta.columns {
+        if c.key == x_key {
+            if c.role == .Temporal {
+                return if y_count > 1 { .Area } else { .Line }
+            }
+            if c.role == .Metric {
+                return .Scatter
+            }
+            if c.role == .Categorical && c.unique_count <= 6 && y_count == 1 {
+                return .Bar
+            }
+            break
+        }
+    }
+    if y_count > 1 { .Composed } else { .Bar }
+}
+
+/// Auto-place a new widget onto the 12-column dashboard grid without overlapping existing cards.
+pub fn DashboardLayout.add_widget(mut dash: DashboardLayout, title: str, query: engine.AggregateQuery) {
+    let span: u64 = if query.x_axis_key.is_empty() { 4 } else { 6 }
+    let next_col: u64 = 0
+    let next_row: u64 = 0
+    for w in dash.widgets {
+        if w.row > next_row {
+            next_row = w.row
+            next_col = w.col + w.col_span
+        } else if w.row == next_row && w.col + w.col_span > next_col {
+            next_col = w.col + w.col_span
+        }
+    }
+    if next_col + span > 12 {
+        next_row += 1
+        next_col = 0
+    }
+    let id = "w_${dash.widgets.len() + 1}"
+    dash.widgets.push(DashboardWidget {
+        id,
+        title: title.clone(),
+        query: query.clone(),
+        col: next_col,
+        row: next_row,
+        col_span: span,
+        row_span: 1,
+    })
+}
+
+/// Swap two dashboard widgets' positions (drag-and-drop reordering).
+pub fn DashboardLayout.swap_widgets(mut dash: DashboardLayout, idx_a: u64, idx_b: u64) {
+    if idx_a >= dash.widgets.len() || idx_b >= dash.widgets.len() || idx_a == idx_b { return }
+    let ca = dash.widgets[idx_a].col
+    let ra = dash.widgets[idx_a].row
+    dash.widgets[idx_a].col = dash.widgets[idx_b].col
+    dash.widgets[idx_a].row = dash.widgets[idx_b].row
+    dash.widgets[idx_b].col = ca
+    dash.widgets[idx_b].row = ra
+}
+
+/// Resize a dashboard widget between compact (4), half (6), wide (8), and full (12) columns.
+pub fn DashboardLayout.resize_widget(mut dash: DashboardLayout, idx: u64, new_span: u64) {
+    if idx >= dash.widgets.len() { return }
+    let s = if new_span < 3 { 3 } else if new_span > 12 { 12 } else { new_span }
+    dash.widgets[idx].col_span = s
+}

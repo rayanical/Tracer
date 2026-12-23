@@ -1,0 +1,23 @@
+namespace net_curl
+
+test "audited curl version reports TLS backend" {
+    provide { CurlNative } {
+        let v = curl_version()
+        assert v.contains("libcurl")
+    }
+}
+
+test "live curl refuses insecure plain http URL" {
+    provide { CurlNative, Live } {
+        let res = try HttpClient.send(HttpRequest {
+            method: "POST",
+            url: "http://example.com/v1/decisions",
+            body: "{}",
+        })
+        assert res.is_err()
+        match res {
+            .Err(e) => assert e.message.contains("https://")
+            .Ok(_) => assert false
+        }
+    }
+}

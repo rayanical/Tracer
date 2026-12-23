@@ -1,0 +1,313 @@
+namespace engine
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SemanticRole {
+    Metric
+    Identifier
+    Temporal
+    Categorical
+    Unknown
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ColumnFormat {
+    Currency
+    Percentage
+    Number
+    Date
+    Identifier
+    General
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Aggregation {
+    Sum
+    Mean
+    Median
+    Count
+    Min
+    Max
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChartType {
+    Bar
+    Line
+    Area
+    Pie
+    Scatter
+    Histogram
+    Boxplot
+    Heatmap
+    Composed
+    Empty
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilterOp {
+    Eq
+    Neq
+    Gt
+    Lt
+    Gte
+    Lte
+    Contains
+    InValues
+    Range
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimeBucket {
+    None
+    Year
+    Month
+    Week
+    Day
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SortBy {
+    Value
+    Label
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FileFormat {
+    Csv
+    Tsv
+    Xlsx
+    Json
+    Parquet
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum JoinKind {
+    Inner
+    Left
+    Right
+    Full
+}
+
+@derive(Eq, Show)
+pub struct EngineError {
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct ImportSettings {
+    pub delimiter: str = ","
+    pub has_header: bool = true
+    pub decimal_separator: str = "."
+    pub date_order: str = "auto"
+    pub null_values: Vec<str> = [""]
+}
+
+@derive(std.Json)
+pub struct QualityIssue {
+    pub severity: str       // "info" | "warn" | "error"
+    pub column: str         // "" for table-wide issues
+    pub kind: str           // "missing_values" | "duplicates" | "outliers" | "mixed_format" | "leading_zeros"
+    pub count: u64
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct ColumnProfile {
+    pub key: str
+    pub original_header: str
+    pub display_name: str
+    pub duck_type: str
+    pub role: SemanticRole = .Unknown
+    pub format: ColumnFormat = .General
+    pub unit: str = ""
+    pub preferred_agg: Aggregation = .Mean
+    pub can_group: bool = false
+    pub can_measure: bool = false
+    pub automatic_measure: bool = false
+    pub null_count: u64 = 0
+    pub non_null_count: u64 = 0
+    pub unique_count: u64 = 0
+    pub numeric_min: f64 = 0.0
+    pub numeric_max: f64 = 0.0
+    pub numeric_mean: f64 = 0.0
+    pub p25: f64 = 0.0
+    pub p50: f64 = 0.0
+    pub p75: f64 = 0.0
+    pub outlier_count: u64 = 0
+    pub has_stats: bool = false
+    pub sample_values: Vec<str> = []
+    pub ai_role_confidence: f64 = 0.0
+    pub user_overridden: bool = false
+}
+
+@derive(std.Json)
+pub struct DataHealth {
+    pub total_rows: u64 = 0
+    pub total_columns: u64 = 0
+    pub missing_cells: u64 = 0
+    pub duplicate_rows: u64 = 0
+    pub outlier_cells: u64 = 0
+    pub quality_score: f64 = 100.0
+    pub issues: Vec<QualityIssue> = []
+}
+
+@derive(std.Json)
+pub struct TransformOp {
+    pub kind: str           // "drop_duplicates" | "fill_null" | "filter_out_null" | "trim" | "calc_col" | "drop_col" | "rename_col" | "cast_col"
+    pub column: str = ""
+    pub arg1: str = ""
+    pub arg2: str = ""
+    pub label: str = ""
+}
+
+@derive(std.Json)
+pub struct DatasetMeta {
+    pub id: str
+    pub name: str
+    pub source_path: str
+    pub source_table: str
+    pub active_table: str
+    pub format: FileFormat = .Csv
+    pub row_count: u64 = 0
+    pub source_row_count: u64 = 0
+    pub version: u64 = 1
+    pub semantic_revision: u64 = 1
+    pub columns: Vec<ColumnProfile> = []
+    pub health: DataHealth = DataHealth {}
+    pub transforms: Vec<TransformOp> = []
+    pub redo_stack: Vec<TransformOp> = []
+    pub summary: str = ""
+    pub suggestions: Vec<str> = []
+    pub last_modified_ns: u64 = 0
+}
+
+@derive(std.Json)
+pub struct FilterSpec {
+    pub column: str
+    pub op: FilterOp = .Eq
+    pub value: str = ""
+    pub values: Vec<str> = []
+    pub include_null: bool = false
+    pub min_val: str = ""
+    pub max_val: str = ""
+}
+
+@derive(std.Json)
+pub struct AggregateQuery {
+    pub dataset_id: str
+    pub x_axis_key: str = ""          // empty => overall-answer chart
+    pub y_axis_keys: Vec<str> = []    // empty with Count => COUNT(*)
+    pub aggregation: Aggregation = .Sum
+    pub chart_type: ChartType = .Bar
+    pub filters: Vec<FilterSpec> = []
+    pub limit: u64 = 20
+    pub sort_by: SortBy = .Value
+    pub group_others: bool = true
+    pub time_bucket: TimeBucket = .None
+    pub title: str = ""
+}
+
+@derive(std.Json)
+pub struct ChartPoint {
+    pub label: str
+    pub values: Vec<f64> = []
+    pub is_others: bool = false
+}
+
+@derive(std.Json)
+pub struct AggregateResult {
+    pub dataset_id: str
+    pub dataset_version: u64 = 1
+    pub title: str = ""
+    pub chart_type: ChartType = .Bar
+    pub aggregation: Aggregation = .Sum
+    pub is_overall: bool = false
+    pub count_rows: bool = false
+    pub x_axis_key: str = ""
+    pub x_axis_label: str = ""
+    pub y_axis_keys: Vec<str> = []
+    pub y_axis_labels: Vec<str> = []
+    pub time_bucket: TimeBucket = .None
+    pub others_label: str = ""
+    pub points: Vec<ChartPoint> = []
+    pub total_matched_rows: u64 = 0
+    pub sql_executed: str = ""
+    pub warnings: Vec<str> = []
+    pub answer_text: str = ""
+}
+
+@derive(std.Json)
+pub struct RowPage {
+    pub columns: Vec<str> = []
+    pub rows: Vec<Vec<str>> = []
+    pub offset: u64 = 0
+    pub limit: u64 = 100
+    pub total_rows: u64 = 0
+}
+
+@derive(std.Json)
+pub struct CsvValidationReport {
+    pub delimiter: u8 = 44u8
+    pub row_count: u64 = 0
+    pub col_count: u64 = 0
+    pub headers: Vec<str> = []
+    pub has_bom: bool = false
+}
+
+pub fn agg_sql_fn(a: Aggregation) -> str {
+    match a {
+        .Sum => "SUM"
+        .Mean => "AVG"
+        .Median => "MEDIAN"
+        .Count => "COUNT"
+        .Min => "MIN"
+        .Max => "MAX"
+    }
+}
+
+pub fn agg_label(a: Aggregation) -> str {
+    match a {
+        .Sum => "Sum"
+        .Mean => "Average"
+        .Median => "Median"
+        .Count => "Count"
+        .Min => "Min"
+        .Max => "Max"
+    }
+}
+
+pub fn role_name(r: SemanticRole) -> str {
+    match r {
+        .Metric => "metric"
+        .Identifier => "identifier"
+        .Temporal => "temporal"
+        .Categorical => "categorical"
+        .Unknown => "unknown"
+    }
+}
+
+pub fn format_name(f: ColumnFormat) -> str {
+    match f {
+        .Currency => "currency"
+        .Percentage => "percentage"
+        .Number => "number"
+        .Date => "date"
+        .Identifier => "identifier"
+        .General => "general"
+    }
+}
+
+pub fn chart_type_name(c: ChartType) -> str {
+    match c {
+        .Bar => "bar"
+        .Line => "line"
+        .Area => "area"
+        .Pie => "pie"
+        .Scatter => "scatter"
+        .Histogram => "histogram"
+        .Boxplot => "boxplot"
+        .Heatmap => "heatmap"
+        .Composed => "composed"
+        .Empty => "empty"
+    }
+}

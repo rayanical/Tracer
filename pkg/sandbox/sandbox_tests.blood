@@ -1,0 +1,102 @@
+namespace sandbox
+
+test "native Welch t-test and OLS regression on real Gapminder dataset" {
+    provide { duckdb.Native, std.sys.Host } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+
+        // Europe vs Africa life expectancy: highly significant difference (p < 0.001)
+        let tt = run_dataset_ttest(ws, meta.id.clone(), "continent", "Europe", "Africa", "life_exp")?
+        assert tt.mean_a > 70.0
+        assert tt.mean_b < 50.0
+        assert tt.significant_05
+        assert tt.p_value < 0.001
+        assert tt.caveat.contains("causal")
+
+        // OLS regression: gdp_percap predicting life_exp -> positive slope & correlation
+        let reg = run_dataset_regression(ws, meta.id.clone(), "gdp_percap", "life_exp")?
+        assert reg.n == 1704
+        assert reg.slope > 0.0
+        assert reg.r > 0.5
+        assert reg.r_squared > 0.25
+        assert reg.p_value < 0.001
+    }
+}
+
+test "native multi-threaded Blood pkg/kmeans clustering, Holt forecast, and Monte Carlo" {
+    provide { std.tasks.PoolTasks } {
+        // Two well-separated 2D clusters near (0,0) and (100,100)
+        let pts: Vec<f64> = [
+            0.0, 0.0,   1.0, 0.5,   -0.5, 1.0,   0.5, -0.5,
+            100.0, 100.0,  101.0, 99.5,  99.0, 100.5,  100.5, 101.0,
+        ]
+        let km = run_kmeans(["x", "y"], pts, 2, 2, 42)?
+        assert km.k == 2
+        assert km.n == 8
+        assert km.clusters.len() == 2
+        assert km.clusters[0].count == 4
+        assert km.clusters[1].count == 4
+    }
+
+    let fc = holt_forecast("sales", [10.0, 12.0, 14.0, 16.0, 18.0, 20.0], 3, 0.5, 0.3)?
+    assert fc.horizon.len() == 3
+    assert fc.horizon[0].predicted > 21.5 && fc.horizon[0].predicted < 22.5
+    assert fc.horizon[2].upper_95 >= fc.horizon[2].predicted
+
+    let mc = monte_carlo_bootstrap("revenue", [100.0, 102.0, 98.0, 101.0, 99.0, 100.0], 500, 7)?
+    assert mc.p50 > 99.0 && mc.p50 < 101.0
+    assert mc.p5 <= mc.p50 && mc.p50 <= mc.p95
+}
+
+test "sandboxed Python blocks network, blocks writes outside workspace, strips secrets, and allows safe analytics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tracer-sb-")?
+        defer { let _ = try tmp.close() }
+        let data_dir = "${tmp.path()}/data"
+        let work_dir = "${tmp.path()}/work"
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(work_dir)?
+        std.sys.write_text("${data_dir}/nums.csv", "v\n10\n20\n30\n")?
+
+        let policy = SandboxPolicy {}
+
+        // 1. Safe computation against read-only dataset succeeds & env has no OPENAI_API_KEY
+        let safe_code = """
+import csv, os
+assert "OPENAI_API_KEY" not in os.environ
+with open(os.path.join(os.environ["TRACER_DATA_DIR"], "nums.csv")) as f:
+    vals = [float(r["v"]) for r in csv.DictReader(f)]
+print(f"SUM={sum(vals)}")
+"""
+        let r1 = run_sandboxed_python(safe_code, data_dir, work_dir, policy)?
+        assert r1.ok
+        assert r1.stdout.contains("SUM=60.0")
+
+        // 2. Network access is blocked at OS Seatbelt level
+        let net_code = """
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2)
+s.connect(("1.1.1.1", 443))
+print("ESCAPED_NET")
+"""
+        let r2 = run_sandboxed_python(net_code, data_dir, work_dir, policy)?
+        assert !r2.ok
+        assert !r2.stdout.contains("ESCAPED_NET")
+
+        // 3. Write outside work_dir is blocked at OS Seatbelt level
+        let escape_code = """
+with open("/tmp/tracer_sandbox_escape_probe.txt", "w") as f:
+    f.write("bad")
+print("ESCAPED_FS")
+"""
+        let r3 = run_sandboxed_python(escape_code, data_dir, work_dir, policy)?
+        assert !r3.ok
+        assert !r3.stdout.contains("ESCAPED_FS")
+
+        // 4. Policy approval gate blocks destructive deletion before spawn
+        let destr = run_sandboxed_python("import shutil; shutil.rmtree('/tmp/foo')", data_dir, work_dir, policy)?
+        assert destr.blocked_by_policy
+    }
+}

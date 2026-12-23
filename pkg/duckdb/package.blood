@@ -1,0 +1,25 @@
+/// Native DuckDB v1.5.6 C API bindings for Tracer (`namespace duckdb`).
+/// Zero `std.Unsafe` in Blood code; all C pointer lifetimes are encapsulated behind
+/// opaque `MutPtr<u8>` handles managed by `duckdb_shim.c`.
+Package {
+    name: "duckdb"
+    src: "."
+    caps: [.Fs, .Env]
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "tracer_duckdb_*",
+        ]
+        common: Link {
+            c_sources: ["duckdb_shim.c"]
+            include_dirs: ["vendor"]
+            lib_dirs: ["vendor"]
+            libs: ["duckdb"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+    batches: [
+        Batch { name: "duckdb", include: ["pkg/duckdb/*.blood"], exclude: ["pkg/duckdb/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/duckdb/*_tests.blood"] }
+    ]
+}

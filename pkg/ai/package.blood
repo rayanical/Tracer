@@ -1,0 +1,19 @@
+/// Tracer AI-native analytics engine (`namespace ai`).
+/// Integrates OpenAI Decisions API (`gpt-6-luna`, /v1/decisions) for fast constrained routing,
+/// schema role inference, and chart planning, plus Responses API (/v1/responses, gpt-6-luna/sol/astra,
+/// store: false) for complex reasoning, labels, explanations, and dashboard generation.
+/// All external HTTPS traffic routes strictly through audited `net_curl.HttpClient`.
+Package {
+    name: "ai"
+    src: "."
+    deps: [
+        Dep { name: "engine", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Db, .Stdio] }
+        Dep { name: "duckdb", allow_ffi: true, caps: [.Fs, .Env] }
+        Dep { name: "net_curl", allow_ffi: true, caps: [.Net] }
+    ]
+    ffi: Ffi { symbols: ["tracer_duckdb_*"] }
+    batches: [
+        Batch { name: "ai", include: ["pkg/ai/*.blood"], exclude: ["pkg/ai/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ai/*_tests.blood"] }
+    ]
+}

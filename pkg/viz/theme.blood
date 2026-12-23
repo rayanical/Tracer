@@ -1,0 +1,163 @@
+namespace viz
+
+/// RGBA color encoded as 0xRRGGBBAA for GPU quads, strokes, PNG raster, and SVG hex formatting.
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8 = 255u8
+}
+
+pub fn Rgba.hex(c: Rgba) -> str {
+    "#${hex2(c.r)}${hex2(c.g)}${hex2(c.b)}"
+}
+
+priv fn hex2(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (v >> 4).to_u64()
+    let lo = (v & 15u8).to_u64()
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_byte(digits.byte(hi))
+    out.push_byte(digits.byte(lo))
+    out.to_str() ?? "00"
+}
+
+/// Tracer Crimson Theme inspired by Anomaly's Blood (`#dc1f3a`, OKLCH dark obsidian & crisp light).
+@derive(Copy)
+pub struct Palette {
+    pub is_dark: bool
+    pub bg_sunken: Rgba
+    pub bg_base: Rgba
+    pub bg_surface: Rgba
+    pub bg_elevated: Rgba
+    pub bg_selected: Rgba
+    pub border: Rgba
+    pub border_accent: Rgba
+    pub text_primary: Rgba
+    pub text_muted: Rgba
+    pub text_faint: Rgba
+    pub accent: Rgba            // Signature Blood crimson (#dc1f3a / #c52b30)
+    pub accent_bright: Rgba     // Highlighted pulse (#ff3b57)
+    pub accent_soft: Rgba       // Subtle crimson tint
+    pub ok: Rgba
+    pub warn: Rgba
+    pub danger: Rgba
+}
+
+pub fn Palette.dark() -> Palette {
+    Palette {
+        is_dark: true,
+        bg_sunken: Rgba { r: 16u8, g: 16u8, b: 16u8 },
+        bg_base: Rgba { r: 25u8, g: 25u8, b: 25u8 },
+        bg_surface: Rgba { r: 31u8, g: 31u8, b: 31u8 },
+        bg_elevated: Rgba { r: 41u8, g: 41u8, b: 41u8 },
+        bg_selected: Rgba { r: 53u8, g: 53u8, b: 53u8 },
+        border: Rgba { r: 53u8, g: 53u8, b: 53u8 },
+        border_accent: Rgba { r: 145u8, g: 51u8, b: 39u8 },
+        text_primary: Rgba { r: 245u8, g: 245u8, b: 245u8 },
+        text_muted: Rgba { r: 187u8, g: 187u8, b: 187u8 },
+        text_faint: Rgba { r: 153u8, g: 153u8, b: 153u8 },
+        accent: Rgba { r: 255u8, g: 73u8, b: 53u8 },
+        accent_bright: Rgba { r: 255u8, g: 121u8, b: 94u8 },
+        accent_soft: Rgba { r: 255u8, g: 73u8, b: 53u8, a: 42u8 },
+        ok: Rgba { r: 74u8, g: 222u8, b: 128u8 },
+        warn: Rgba { r: 245u8, g: 176u8, b: 65u8 },
+        danger: Rgba { r: 251u8, g: 113u8, b: 133u8 },
+    }
+}
+
+pub fn Palette.light() -> Palette {
+    Palette {
+        is_dark: false,
+        bg_sunken: Rgba { r: 244u8, g: 244u8, b: 244u8 },
+        bg_base: Rgba { r: 255u8, g: 255u8, b: 255u8 },
+        bg_surface: Rgba { r: 250u8, g: 250u8, b: 250u8 },
+        bg_elevated: Rgba { r: 238u8, g: 238u8, b: 238u8 },
+        bg_selected: Rgba { r: 229u8, g: 229u8, b: 229u8 },
+        border: Rgba { r: 221u8, g: 221u8, b: 221u8 },
+        border_accent: Rgba { r: 193u8, g: 52u8, b: 34u8 },
+        text_primary: Rgba { r: 25u8, g: 25u8, b: 25u8 },
+        text_muted: Rgba { r: 85u8, g: 85u8, b: 85u8 },
+        text_faint: Rgba { r: 104u8, g: 104u8, b: 104u8 },
+        accent: Rgba { r: 195u8, g: 46u8, b: 26u8 },
+        accent_bright: Rgba { r: 229u8, g: 56u8, b: 32u8 },
+        accent_soft: Rgba { r: 195u8, g: 46u8, b: 26u8, a: 28u8 },
+        ok: Rgba { r: 22u8, g: 142u8, b: 74u8 },
+        warn: Rgba { r: 176u8, g: 112u8, b: 8u8 },
+        danger: Rgba { r: 185u8, g: 28u8, b: 48u8 },
+    }
+}
+
+/// 8-color chart series palette anchored in Blood Crimson.
+pub fn series_color(index: u64, is_dark: bool) -> Rgba {
+    let idx = index % 8
+    if is_dark {
+        match idx {
+            0 => Rgba { r: 255u8, g: 73u8, b: 53u8 }    // Blood Crimson
+            1 => Rgba { r: 255u8, g: 107u8, b: 122u8 }  // Coral Rose
+            2 => Rgba { r: 245u8, g: 158u8, b: 11u8 }   // Amber
+            3 => Rgba { r: 56u8, g: 189u8, b: 248u8 }   // Cyan
+            4 => Rgba { r: 52u8, g: 211u8, b: 153u8 }   // Emerald
+            5 => Rgba { r: 167u8, g: 139u8, b: 250u8 }  // Violet
+            6 => Rgba { r: 251u8, g: 146u8, b: 60u8 }   // Orange
+            _ => Rgba { r: 148u8, g: 163u8, b: 184u8 }  // Cool Slate
+        }
+    } else {
+        match idx {
+            0 => Rgba { r: 195u8, g: 46u8, b: 26u8 }
+            1 => Rgba { r: 225u8, g: 75u8, b: 92u8 }
+            2 => Rgba { r: 217u8, g: 119u8, b: 6u8 }
+            3 => Rgba { r: 2u8, g: 132u8, b: 199u8 }
+            4 => Rgba { r: 5u8, g: 150u8, b: 105u8 }
+            5 => Rgba { r: 124u8, g: 58u8, b: 237u8 }
+            6 => Rgba { r: 234u8, g: 88u8, b: 12u8 }
+            _ => Rgba { r: 100u8, g: 116u8, b: 139u8 }
+        }
+    }
+}
+
+/// Compact human-readable numeric formatting matching Analytico's `formatValue.ts` (`1.2M`, `42.5K`, `$120`).
+pub fn format_compact(val: f64, fmt: engine.ColumnFormat) -> str {
+    let neg = val < 0.0
+    let av = if neg { -val } else { val }
+    let sign = if neg { "-" } else { "" }
+
+    if fmt == .Percentage {
+        let pct = av * 100.0
+        return "${sign}${format_1dec(pct)}%"
+    }
+
+    let prefix = if fmt == .Currency { "$" } else { "" }
+    if av >= 1_000_000_000.0 {
+        "${sign}${prefix}${format_1dec(av / 1_000_000_000.0)}B"
+    } else if av >= 1_000_000.0 {
+        "${sign}${prefix}${format_1dec(av / 1_000_000.0)}M"
+    } else if av >= 10_000.0 {
+        "${sign}${prefix}${format_1dec(av / 1_000.0)}K"
+    } else if av >= 100.0 || av == 0.0 {
+        "${sign}${prefix}${format_1dec(av)}"
+    } else {
+        "${sign}${prefix}${format_2dec(av)}"
+    }
+}
+
+priv fn format_1dec(v: f64) -> str {
+    let scaled = (v * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    if frac == 0 { "${whole}" } else { "${whole}.${frac}" }
+}
+
+priv fn format_2dec(v: f64) -> str {
+    let scaled = (v * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    if frac == 0 {
+        "${whole}"
+    } else if frac < 10 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}

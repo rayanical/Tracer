@@ -1,0 +1,177 @@
+namespace ai
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModelTier {
+    Luna    // gpt-6-luna: $0.10/1M in, $0.50/1M out ($0.00 out on Decisions API)
+    Sol     // gpt-6-sol:  $2.00/1M in, $10.00/1M out (balanced reasoning & agents)
+    Astra   // gpt-6-astra: $10.00/1M in, $50.00/1M out (flagship deep reasoning)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IntentKind {
+    ChartQuery
+    DashboardBuild
+    StatisticalExperiment
+    DataCleaning
+    Explanation
+    MultiDatasetJoin
+}
+
+@derive(Eq, Show)
+pub struct AiError {
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct AiConfig {
+    pub enabled: bool = false
+    pub api_key: str = ""
+    pub base_url: str = "https://api.openai.com"
+    pub decisions_model: str = "gpt-6-luna"
+    pub responses_tier: ModelTier = .Sol
+    pub timeout_ms: u64 = 15000
+    pub share_training_data: bool = false  // Always false unless user explicitly opts in
+    pub send_sample_rows: bool = false
+    pub max_sample_rows: u64 = 5
+}
+
+@derive(std.Json)
+pub struct PayloadAuditEntry {
+    pub endpoint: str
+    pub model: str
+    pub dataset_id: str
+    pub request_bytes: u64
+    pub summary: str
+    pub status: u64
+    pub latency_ms: u64
+}
+
+@derive(std.Json)
+pub struct ConversationTurn {
+    pub role: str       // "user" | "assistant"
+    pub text: str
+    pub query_summary: str = ""
+}
+
+@derive(std.Json)
+pub struct InsightItem {
+    pub title: str
+    pub category: str   // "anomaly" | "trend" | "correlation" | "concentration" | "quality"
+    pub severity: str   // "high" | "medium" | "info"
+    pub detail: str
+    pub citation: str   // exact DuckDB operation / column / row count
+    pub suggested_query: Option<engine.AggregateQuery> = .None
+}
+
+@derive(std.Json)
+pub struct PlannedAnswer {
+    pub tool: str = ""
+    pub kind: str       // "chart" | "clarification" | "experiment" | "dashboard"
+    pub backend: str    // "decisions" | "responses" | "local"
+    pub intent: IntentKind = .ChartQuery
+    pub query: Option<engine.AggregateQuery> = .None
+    pub clarification: str = ""
+    pub explanation: str = ""
+    pub assumptions: Vec<str> = []
+    pub follow_ups: Vec<str> = []
+    pub audit: Option<PayloadAuditEntry> = .None
+}
+
+@derive(std.Json)
+pub struct RoleProposal {
+    pub column_key: str
+    pub proposed_role: engine.SemanticRole
+    pub confidence: f64
+    pub choice_prob: f64
+    pub accepted: bool
+    pub reason: str = ""
+}
+
+pub fn model_id(tier: ModelTier) -> str {
+    match tier {
+        .Luna => "gpt-6-luna"
+        .Sol => "gpt-6-sol"
+        .Astra => "gpt-6-astra"
+    }
+}
+
+pub fn model_pricing_summary(tier: ModelTier) -> str {
+    match tier {
+        .Luna => "gpt-6-luna: $0.10/1M in, $0.50/1M out ($0.00 out on Decisions)"
+        .Sol => "gpt-6-sol: $2.00/1M in, $10.00/1M out (cached $0.10/1M)"
+        .Astra => "gpt-6-astra: $10.00/1M in, $50.00/1M out (cached $1.00/1M)"
+    }
+}
+
+/// JSON string escaping helper for deterministic payload construction.
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 { out.push_byte(32u8) }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Build minimal, transparent schema snapshot JSON (never sends full raw dataset!).
+pub fn build_bounded_schema_json(meta: engine.DatasetMeta, send_samples: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"dataset\":\"")
+    out.push_str(json_escape(meta.name))
+    out.push_str("\",\"rows\":")
+    out.push_u64(meta.row_count)
+    out.push_str(",\"columns\":[")
+    let max_cols = if meta.columns.len() > 64 { 64 } else { meta.columns.len() }
+    for i in 0..max_cols {
+        if i > 0 { out.push_byte(44u8) }
+        let c = meta.columns[i]
+        out.push_str("{\"key\":\"")
+        out.push_str(json_escape(c.key))
+        out.push_str("\",\"label\":\"")
+        out.push_str(json_escape(c.display_name))
+        out.push_str("\",\"type\":\"")
+        out.push_str(json_escape(c.duck_type))
+        out.push_str("\",\"role\":\"")
+        out.push_str(engine.role_name(c.role))
+        out.push_str("\",\"unique\":")
+        out.push_u64(c.unique_count)
+        out.push_str(",\"nulls\":")
+        out.push_u64(c.null_count)
+        if c.has_stats {
+            out.push_str(",\"min\":${c.numeric_min},\"max\":${c.numeric_max},\"mean\":${c.numeric_mean}")
+        }
+        if send_samples && c.sample_values.len() > 0 {
+            out.push_str(",\"samples\":[")
+            let sc = if c.sample_values.len() > 6 { 6 } else { c.sample_values.len() }
+            for j in 0..sc {
+                if j > 0 { out.push_byte(44u8) }
+                out.push_byte(34u8)
+                let sv = c.sample_values[j]
+                let trunc = if sv.len() > 64 { sv[0..sv.floor_char_boundary(64)].clone() } else { sv.clone() }
+                out.push_str(json_escape(trunc))
+                out.push_byte(34u8)
+            }
+            out.push_byte(93u8)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}

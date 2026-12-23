@@ -1,0 +1,98 @@
+{
+  "system": "Tracer Native (Blood v0.0.19 + Blood UI Metal + Native DuckDB v1.5.6 C API)",
+  "startup": {
+    "runs": 5,
+    "median_ms": 5.71,
+    "range_ms": [
+      5.01,
+      9.06
+    ],
+    "median_rss_mib": 24.27
+  },
+  "executable_size_mb": {
+    "tracer_binary_mb": 9.17,
+    "libduckdb_universal_mb": 111.56
+  },
+  "workloads": {
+    "gapminder": {
+      "runs": 5,
+      "rows": 1704,
+      "columns": 6,
+      "file_size_mb": 0.078,
+      "ingest_median_ms": 14.47,
+      "ingest_range_ms": [
+        14.4,
+        16.39
+      ],
+      "query_cold_median_ms": 0.49,
+      "query_warm_median_ms": 0.002,
+      "peak_rss_median_mib": 43.28,
+      "chart_points": 5,
+      "checksum": 319.8189
+    },
+    "small_10k": {
+      "runs": 5,
+      "rows": 10000,
+      "columns": 5,
+      "file_size_mb": 0.279,
+      "ingest_median_ms": 26.71,
+      "ingest_range_ms": [
+        26.45,
+        27.43
+      ],
+      "query_cold_median_ms": 0.58,
+      "query_warm_median_ms": 0.002,
+      "peak_rss_median_mib": 44.86,
+      "chart_points": 10,
+      "checksum": 4997545.0
+    },
+    "wide_10k_50c": {
+      "runs": 5,
+      "rows": 10000,
+      "columns": 50,
+      "file_size_mb": 1.949,
+      "ingest_median_ms": 183.12,
+      "ingest_range_ms": [
+        182.39,
+        186.4
+      ],
+      "query_cold_median_ms": 0.71,
+      "query_warm_median_ms": 0.006,
+      "peak_rss_median_mib": 106.31,
+      "chart_points": 10,
+      "checksum": 4997545.0
+    },
+    "medium_100k": {
+      "runs": 5,
+      "rows": 100000,
+      "columns": 10,
+      "file_size_mb": 4.641,
+      "ingest_median_ms": 254.31,
+      "ingest_range_ms": [
+        253.64,
+        257.79
+      ],
+      "query_cold_median_ms": 1.73,
+      "query_warm_median_ms": 0.003,
+      "peak_rss_median_mib": 94.12,
+      "chart_points": 10,
+      "checksum": 49979950.0
+    },
+    "million_1m": {
+      "runs": 5,
+      "rows": 1000000,
+      "columns": 5,
+      "file_size_mb": 27.859,
+      "ingest_median_ms": 515.29,
+      "ingest_range_ms": [
+        514.26,
+        531.22
+      ],
+      "query_cold_median_ms": 4.16,
+      "query_warm_median_ms": 0.003,
+      "peak_rss_median_mib": 237.38,
+      "chart_points": 10,
+      "checksum": 500249500.0
+    }
+  }
+}

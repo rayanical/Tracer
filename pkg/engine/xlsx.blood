@@ -1,0 +1,217 @@
+namespace engine
+
+/// Pure-Blood Excel `.xlsx` (OOXML) sheet reader using `pkg/zip` + `pkg/xml` (`caps: []`).
+/// Extracts `xl/sharedStrings.xml` and the first worksheet (`xl/worksheets/sheet1.xml`)
+/// and writes a clean RFC-4180 CSV byte buffer ready for native DuckDB bulk ingestion.
+pub fn xlsx_to_csv_bytes(raw: [u8]) -> Vec<u8> fails { EngineError } {
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(raw, opts) catch {
+        e => fail EngineError { message: "Invalid XLSX archive: ${e}" }
+    }
+
+    // 1. Parse optional sharedStrings table (`xl/sharedStrings.xml`)
+    let shared: Vec<str> = []
+    let ss_res = try archive.bytes("xl/sharedStrings.xml", opts)
+    if ss_res is .Ok(ss_bytes) {
+        shared = parse_shared_strings(ss_bytes)?
+    }
+
+    // 2. Locate first worksheet (`xl/worksheets/sheet1.xml` or first matching entry)
+    let sheet_path = "xl/worksheets/sheet1.xml"
+    let sheet_bytes = archive.bytes(sheet_path, opts) catch {
+        _ => {
+            let found = ""
+            for entry in archive.entries() {
+                if entry.path.starts_with("xl/worksheets/sheet") && entry.path.ends_with(".xml") {
+                    found = entry.path.clone()
+                    break
+                }
+            }
+            if found.is_empty() {
+                fail EngineError { message: "XLSX workbook contains no worksheet XML" }
+            }
+            archive.bytes(found, opts) catch {
+                e => fail EngineError { message: "Failed reading worksheet ${found}: ${e}" }
+            }
+        }
+    }
+
+    // 3. Stream worksheet XML cells and materialize CSV rows
+    let rows = parse_worksheet_rows(sheet_bytes, shared)?
+    if rows.is_empty() {
+        fail EngineError { message: "XLSX worksheet is empty" }
+    }
+    let max_cols: u64 = 0
+    for row in rows {
+        if row.len() > max_cols { max_cols = row.len() }
+    }
+    if max_cols == 0 {
+        fail EngineError { message: "XLSX worksheet has zero columns" }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(sheet_bytes.len())
+    let csv_opts = csv.Options.rfc4180()
+    for row in rows {
+        for c in 0..max_cols {
+            if c > 0 { out.push_byte(44u8) }
+            let val = if c < row.len() { row[c].clone() } else { "" }
+            csv.write_field(mut out, std.bytes.of_str(val), csv_opts)
+        }
+        out.push_byte(10u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_shared_strings(data: [u8]) -> Vec<str> fails { EngineError } {
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let out: Vec<str> = []
+    let in_si = false
+    let in_t = false
+    let cur = std.bytes.Bytes.new()
+    loop {
+        let step = sc.next() catch {
+            e => fail EngineError { message: "XLSX sharedStrings XML error: ${e}" }
+        }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "si") {
+                            in_si = true
+                            cur.clear()
+                        } else if in_si && token.named(buf, "t") {
+                            in_t = true
+                        }
+                    }
+                    .EndTag => {
+                        if token.named(buf, "t") {
+                            in_t = false
+                        } else if token.named(buf, "si") {
+                            in_si = false
+                            out.push(cur.to_str() ?? "")
+                            cur.clear()
+                        }
+                    }
+                    .Text => {
+                        if in_si && in_t {
+                            let decoded = xml.decode(token.content(buf))
+                            cur.push_str(decoded)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    move out
+}
+
+/// Convert Excel column letters (e.g. "A1" -> 0, "B3" -> 1, "AA5" -> 26).
+priv fn parse_col_index(cell_ref: str) -> u64 {
+    let bytes = std.bytes.of_str(cell_ref)
+    let col: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 65 && b <= 90 {
+            col = col * 26 + (b - 64).to_u64()
+        } else if b >= 97 && b <= 122 {
+            col = col * 26 + (b - 96).to_u64()
+        } else {
+            break
+        }
+    }
+    if col == 0 { 0 } else { col - 1 }
+}
+
+priv fn parse_worksheet_rows(data: [u8], shared: [str]) -> Vec<Vec<str>> fails { EngineError } {
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let rows: Vec<Vec<str>> = []
+    let cur_row: Vec<str> = []
+    let in_row = false
+    let in_cell = false
+    let in_val = false
+    let in_inline_t = false
+    let cell_type = ""
+    let cell_col: u64 = 0
+    let val_buf = std.bytes.Bytes.new()
+
+    loop {
+        let step = sc.next() catch {
+            e => fail EngineError { message: "XLSX worksheet XML error: ${e}" }
+        }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "row") {
+                            in_row = true
+                            cur_row = []
+                        } else if in_row && token.named(buf, "c") {
+                            in_cell = true
+                            val_buf.clear()
+                            cell_type = match token.attr(buf, "t") {
+                                .Some(a) => a.value(buf)
+                                .None => ""
+                            }
+                            cell_col = match token.attr(buf, "r") {
+                                .Some(a) => parse_col_index(a.value(buf))
+                                .None => cur_row.len()
+                            }
+                        } else if in_cell && token.named(buf, "v") {
+                            in_val = true
+                        } else if in_cell && token.named(buf, "t") {
+                            in_inline_t = true
+                        }
+                    }
+                    .EndTag => {
+                        if token.named(buf, "v") {
+                            in_val = false
+                        } else if token.named(buf, "t") {
+                            in_inline_t = false
+                        } else if token.named(buf, "c") {
+                            in_cell = false
+                            let raw_val = val_buf.to_str() ?? ""
+                            let resolved = if cell_type == "s" {
+                                let idx = std.num.parse_u64(raw_val.trim()) ?? 999_999_999
+                                if idx < shared.len() { shared[idx].clone() } else { raw_val }
+                            } else if cell_type == "b" {
+                                if raw_val == "1" { "true" } else { "false" }
+                            } else {
+                                raw_val
+                            }
+                            while cur_row.len() < cell_col {
+                                cur_row.push("")
+                            }
+                            if cell_col == cur_row.len() {
+                                cur_row.push(move resolved)
+                            } else {
+                                cur_row[cell_col] = move resolved
+                            }
+                        } else if token.named(buf, "row") {
+                            in_row = false
+                            if !cur_row.is_empty() {
+                                rows.push(move cur_row)
+                                cur_row = []
+                            }
+                        }
+                    }
+                    .Text => {
+                        if in_cell && (in_val || in_inline_t) {
+                            val_buf.push_str(xml.decode(token.content(buf)))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    move rows
+}

@@ -1,0 +1,457 @@
+namespace engine
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn to_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Convert raw header names into deterministic snake_case identifiers matching Analytico parity.
+/// Example: "lifeExp" -> "life_exp", "Amount (USD)" -> "amount_usd", "GDP per cap" -> "gdp_per_cap".
+pub fn normalize_header_single(raw: str, idx: u64) -> str {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+    let prev_under = true
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_ascii_alpha(b) || is_ascii_digit(b) {
+            if is_ascii_upper(b) && i > 0 {
+                let prev = bytes[i - 1]
+                let next_lower = i + 1 < bytes.len() && is_ascii_lower(bytes[i + 1])
+                if (is_ascii_lower(prev) || is_ascii_digit(prev) || (is_ascii_upper(prev) && next_lower)) && !prev_under {
+                    out.push_byte(95u8)
+                }
+            }
+            out.push_byte(to_lower_byte(b))
+            prev_under = false
+        } else if !prev_under {
+            out.push_byte(95u8)
+            prev_under = true
+        }
+    }
+    let s = out.to_str() ?? ""
+    let clean = strip_trailing_underscores(s)
+    if clean.is_empty() {
+        return "column_${idx + 1}"
+    }
+    let first = clean.byte(0)
+    if is_ascii_digit(first) {
+        return "col_${clean}"
+    }
+    clean
+}
+
+priv fn strip_trailing_underscores(s: str) -> str {
+    let n = s.len()
+    let end = n
+    while end > 0 && s.byte(end - 1) == 95u8 {
+        end -= 1
+    }
+    if end == 0 { return "" }
+    s[0..end].clone()
+}
+
+/// Produce collision-free normalized snake_case headers (`name`, `name_2`, `name_3`).
+pub fn normalize_headers(raw_headers: [str]) -> Vec<str> {
+    let seen = Map.new<str, u64>()
+    let out = Vec.with_capacity<str>(raw_headers.len())
+    for i in 0..raw_headers.len() {
+        let base = normalize_header_single(raw_headers[i], i)
+        let candidate = base.clone()
+        if seen.contains(candidate) {
+            let n: u64 = 2
+            loop {
+                let try_name = "${base}_${n}"
+                if !seen.contains(try_name) {
+                    candidate = try_name
+                    break
+                }
+                n += 1
+            }
+        }
+        seen.insert(candidate.clone(), 1u64)
+        out.push(move candidate)
+    }
+    move out
+}
+
+/// Convert a normalized snake_case key to a human-readable title fallback.
+pub fn humanize_key(key: str) -> str {
+    let parts = key.split("_")
+    let out = std.bytes.Bytes.with_capacity(key.len() + 4)
+    let first_word = true
+    for p in parts {
+        if p.is_empty() { continue }
+        if !first_word { out.push_byte(32u8) }
+        first_word = false
+        let b0 = p.byte(0)
+        if b0 >= 97 && b0 <= 122 {
+            out.push_byte(b0 - 32)
+        } else {
+            out.push_byte(b0)
+        }
+        if p.len() > 1 {
+            out.push_str(p[1..p.len()])
+        }
+    }
+    out.to_str() ?? key.clone()
+}
+
+/// Detect CSV delimiter from header + sample lines (`,`, `;`, `\t`, `|`).
+pub fn sniff_delimiter(sample: [u8]) -> u8 {
+    let candidates: [u8; 4] = [44u8, 59u8, 9u8, 124u8] // ',', ';', '\t', '|'
+    let best: u8 = 44u8
+    let best_score: u64 = 0
+    let lines_checked: u64 = 0
+    // Scan first 8 KiB
+    let limit = if sample.len() > 8192 { 8192 } else { sample.len() }
+    for delim in candidates {
+        let counts: Vec<u64> = []
+        let in_quote = false
+        let c: u64 = 0
+        for i in 0..limit {
+            let b = sample[i]
+            if b == 34u8 {
+                in_quote = !in_quote
+            } else if !in_quote {
+                if b == delim {
+                    c += 1
+                } else if b == 10u8 {
+                    counts.push(c)
+                    c = 0
+                    if counts.len() >= 10 { break }
+                }
+            }
+        }
+        if c > 0 && counts.len() < 10 { counts.push(c) }
+        if counts.len() == 0 || counts[0] == 0 { continue }
+        let header_c = counts[0]
+        let consistent: u64 = 0
+        for k in 0..counts.len() {
+            if counts[k] == header_c { consistent += 1 }
+        }
+        let score = consistent * 1000 + header_c
+        if score > best_score {
+            best_score = score
+            best = delim
+            lines_checked = counts.len()
+        }
+    }
+    let _ = lines_checked
+    best
+}
+
+/// Fast SIMD-accelerated structural validation using Blood's pure `pkg/csv` library!
+/// Rejects NUL bytes, jagged rows, empty headers, >256 columns, or >5M rows.
+pub fn validate_csv_bytes(data: [u8], explicit_delim: u8) -> CsvValidationReport fails { EngineError } {
+    if data.len() == 0 {
+        fail EngineError { message: "CSV file is empty" }
+    }
+    // Check for NUL bytes in prefix (first 64 KiB)
+    let nul_cap = if data.len() > 65536 { 65536 } else { data.len() }
+    for i in 0..nul_cap {
+        if data[i] == 0u8 {
+            fail EngineError { message: "CSV contains NUL byte at offset ${i}" }
+        }
+    }
+    let bom = csv.bom_len(data)
+    let body = data[bom..data.len()]
+    let delim = if explicit_delim != 0u8 { explicit_delim } else { sniff_delimiter(body) }
+    let opts = csv.Options { delimiter: delim, strict_quotes: false, max_fields_per_row: 512 }
+    let cur = csv.Cursor.new(bom, 1)
+    let rec = csv.OwnedRecord.new()
+
+    // Read header record (skipping leading blank lines)
+    let headers: Vec<str> = []
+    let col_count: u64 = 0
+    loop {
+        let step = cur.next_record(data, opts, mut rec) catch {
+            e => fail EngineError { message: "CSV parse error in header: ${e}" }
+        }
+        match step {
+            .None => fail EngineError { message: "CSV file has no header row" }
+            .Some(row) => {
+                if row.fields == 0 { continue }
+                col_count = row.fields
+                if col_count > 256 {
+                    fail EngineError { message: "CSV exceeds 256 column limit (found ${col_count})" }
+                }
+                for i in 0..col_count {
+                    let fv = rec.field(i)
+                    let hs = std.text.from_utf8_slice(fv) ?? ""
+                    headers.push(move hs)
+                }
+                break
+            }
+        }
+    }
+
+    // Fast structural pass over rows using Blood's zero-alloc FieldSpan cursor
+    let spans: Vec<csv.FieldSpan> = []
+    let row_count: u64 = 0
+    loop {
+        let step = cur.next_row(data, opts, mut spans) catch {
+            e => fail EngineError { message: "CSV parse error at row ${row_count + 2}: ${e}" }
+        }
+        match step {
+            .None => break
+            .Some(row) => {
+                if row.fields == 0 { continue }
+                if row.fields != col_count {
+                    fail EngineError {
+                        message: "Jagged CSV row at line ${row.line}: expected ${col_count} fields, found ${row.fields}"
+                    }
+                }
+                row_count += 1
+                if row_count > 5_000_000 {
+                    fail EngineError { message: "CSV exceeds 5,000,000 row limit" }
+                }
+            }
+        }
+    }
+
+    CsvValidationReport {
+        delimiter: delim,
+        row_count,
+        col_count,
+        headers: move headers,
+        has_bom: bom > 0,
+    }
+}
+
+/// Detect whether a column name strongly indicates an identifier (matching Analytico policy).
+pub fn is_identifier_name(key: str) -> bool {
+    if key == "id" || key == "code" || key == "zip" || key == "zipcode" || key == "postal"
+        || key == "ssn" || key == "phone" || key == "sku" || key == "key" || key == "serial"
+        || key == "account" || key == "invoice" || key == "order_number" || key == "index"
+    {
+        return true
+    }
+    if key.ends_with("_id") || key.starts_with("id_") || key.ends_with("_code")
+        || key.ends_with("_zip") || key.ends_with("_key") || key.ends_with("_sku")
+        || key.ends_with("_no") || key.ends_with("_num")
+    {
+        return true
+    }
+    false
+}
+
+/// Detect whether a column name suggests a quantitative measure.
+pub fn is_measure_hint(key: str) -> bool {
+    key.contains("amount") || key.contains("price") || key.contains("cost") || key.contains("revenue")
+        || key.contains("sales") || key.contains("profit") || key.contains("total") || key.contains("rate")
+        || key.contains("score") || key.contains("count") || key.contains("qty") || key.contains("quantity")
+        || key.contains("units") || key.contains("pop") || key.contains("gdp") || key.contains("life")
+        || key.contains("age") || key.contains("salary") || key.contains("income") || key.contains("balance")
+        || key.contains("fare") || key.contains("tip") || key.contains("distance") || key.contains("duration")
+        || key.contains("temp") || key.contains("weight") || key.contains("height") || key.contains("value")
+        || key.contains("measure") || key.contains("pct") || key.contains("percent") || key.contains("margin")
+        || key.contains("carat") || key.contains("depth") || key.contains("bill")
+}
+
+/// Detect whether a column name suggests a calendar component or temporal axis.
+pub fn is_temporal_name(key: str) -> bool {
+    key == "year" || key == "date" || key == "time" || key == "timestamp" || key == "month"
+        || key == "day" || key == "week" || key == "quarter" || key == "datetime"
+        || key.ends_with("_date") || key.ends_with("_at") || key.ends_with("_time")
+        || key.ends_with("_year") || key.starts_with("date_")
+}
+
+/// Deterministic semantic role & capability inference (preserves Analytico's `infer_column_usage`).
+pub fn infer_column_profile(move col: ColumnProfile, total_rows: u64) -> ColumnProfile {
+    let is_num = col.duck_type == "BIGINT" || col.duck_type == "UBIGINT" || col.duck_type == "DOUBLE"
+        || col.duck_type == "INTEGER" || col.duck_type == "FLOAT" || col.duck_type == "DECIMAL"
+    let is_date = col.duck_type == "DATE" || col.duck_type == "TIMESTAMP"
+
+    if is_date {
+        col.role = .Temporal
+        col.format = .Date
+        col.can_group = true
+        col.can_measure = false
+        col.automatic_measure = false
+        return move col
+    }
+
+    if is_identifier_name(col.key) {
+        col.role = .Identifier
+        col.format = .Identifier
+        col.can_group = col.unique_count <= 200
+        col.can_measure = false
+        col.automatic_measure = false
+        col.preferred_agg = .Count
+        return move col
+    }
+
+    if is_num {
+        // Year column detection (integers in 1800..=2150 with temporal name or <= 200 distinct values)
+        let looks_year = (col.key == "year" || col.key.ends_with("_year"))
+            && col.has_stats && col.numeric_min >= 1800.0 && col.numeric_max <= 2150.0
+        if looks_year {
+            col.role = .Temporal
+            col.format = .Number
+            col.can_group = true
+            col.can_measure = false
+            col.automatic_measure = false
+            return move col
+        }
+        // High-uniqueness integer without measure hint -> Identifier if nearly 1:1 with rows
+        let is_int = col.duck_type == "BIGINT" || col.duck_type == "UBIGINT" || col.duck_type == "INTEGER"
+        if is_int && total_rows >= 20 && col.unique_count == col.non_null_count && !is_measure_hint(col.key) {
+            col.role = .Identifier
+            col.format = .Identifier
+            col.can_group = false
+            col.can_measure = false
+            col.automatic_measure = false
+            col.preferred_agg = .Count
+            return move col
+        }
+        col.role = .Metric
+        if col.format == .General {
+            if col.key.contains("usd") || col.key.contains("price") || col.key.contains("revenue")
+                || col.key.contains("salary") || col.key.contains("cost") || col.key.contains("fare")
+                || col.key.contains("gdp") || col.key.contains("amount")
+            {
+                col.format = .Currency
+            } else if col.key.contains("pct") || col.key.contains("percent") || col.key.contains("rate") {
+                col.format = .Percentage
+            } else {
+                col.format = .Number
+            }
+        }
+        col.can_group = col.unique_count <= 50
+        col.can_measure = true
+        col.automatic_measure = true
+        col.preferred_agg = if col.key.contains("price") || col.key.contains("rate") || col.key.contains("score")
+            || col.key.contains("age") || col.key.contains("life") || col.key.contains("avg")
+            || col.key.contains("temp") || col.key.contains("gdp")
+        {
+            .Mean
+        } else {
+            .Sum
+        }
+        return move col
+    }
+
+    // String / boolean columns
+    if total_rows >= 20 && col.unique_count == col.non_null_count && col.unique_count > 50 {
+        col.role = .Identifier
+        col.format = .Identifier
+        col.can_group = false
+        col.can_measure = false
+        col.automatic_measure = false
+        col.preferred_agg = .Count
+    } else {
+        col.role = .Categorical
+        col.format = .General
+        col.can_group = true
+        col.can_measure = false
+        col.automatic_measure = false
+        col.preferred_agg = .Count
+    }
+    move col
+}
+
+/// Recommend a sensible default chart plan for a newly loaded dataset.
+pub fn default_chart_query(meta: DatasetMeta) -> AggregateQuery {
+    let x_key = ""
+    let x_is_temporal = false
+    let y_key = ""
+    let y_agg = Aggregation.Sum
+
+    // Prefer a low-cardinality categorical or temporal column for X
+    for c in meta.columns {
+        if c.role == .Temporal && x_key.is_empty() {
+            x_key = c.key.clone()
+            x_is_temporal = true
+        }
+    }
+    if x_key.is_empty() {
+        for c in meta.columns {
+            if c.role == .Categorical && c.unique_count >= 2 && c.unique_count <= 50 {
+                x_key = c.key.clone()
+                break
+            }
+        }
+    }
+    if x_key.is_empty() {
+        for c in meta.columns {
+            if c.can_group && c.unique_count >= 2 {
+                x_key = c.key.clone()
+                break
+            }
+        }
+    }
+
+    // Prefer first automatic measure for Y
+    for c in meta.columns {
+        if c.automatic_measure && c.key != x_key {
+            y_key = c.key.clone()
+            y_agg = c.preferred_agg
+            break
+        }
+    }
+
+    let chart_type = if x_is_temporal { ChartType.Line } else { ChartType.Bar }
+    let y_keys: Vec<str> = if y_key.is_empty() { [] } else { [y_key.clone()] }
+    let agg = if y_key.is_empty() { Aggregation.Count } else { y_agg }
+    let title = if y_key.is_empty() && !x_key.is_empty() {
+        "Record count by ${humanize_key(x_key)}"
+    } else if !y_key.is_empty() && !x_key.is_empty() {
+        "${agg_label(agg)} of ${humanize_key(y_key)} by ${humanize_key(x_key)}"
+    } else {
+        "${meta.name} overview"
+    }
+
+    AggregateQuery {
+        dataset_id: meta.id.clone(),
+        x_axis_key: x_key,
+        y_axis_keys: move y_keys,
+        aggregation: agg,
+        chart_type,
+        sort_by: if x_is_temporal { .Label } else { .Value },
+        title,
+    }
+}
+
+/// Generate dataset-aware suggested analytical questions offline (enhanced by AI when enabled).
+pub fn default_suggestions(meta: DatasetMeta) -> Vec<str> {
+    let out: Vec<str> = []
+    let metrics: Vec<str> = []
+    let cats: Vec<str> = []
+    let temps: Vec<str> = []
+    for c in meta.columns {
+        if c.role == .Metric { metrics.push(c.display_name.clone()) }
+        else if c.role == .Categorical && c.unique_count >= 2 && c.unique_count <= 40 { cats.push(c.display_name.clone()) }
+        else if c.role == .Temporal { temps.push(c.display_name.clone()) }
+    }
+    if metrics.len() > 0 && cats.len() > 0 {
+        out.push("Compare average ${metrics[0]} by ${cats[0]}")
+    }
+    if metrics.len() > 0 && temps.len() > 0 {
+        out.push("How does ${metrics[0]} trend over ${temps[0]}?")
+    }
+    if metrics.len() >= 2 {
+        out.push("Test correlation between ${metrics[0]} and ${metrics[1]}")
+    } else if cats.len() > 0 {
+        out.push("What are the top ${cats[0]} categories by count?")
+    }
+    if out.is_empty() {
+        out.push("Summarize the key patterns in ${meta.name}")
+    }
+    move out
+}

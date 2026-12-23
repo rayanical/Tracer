@@ -1,0 +1,138 @@
+namespace ai
+
+layer MockDecisionsOk: net_curl.HttpClient {
+    fn send(req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        if req.url.contains("/v1/decisions") {
+            return net_curl.HttpResponse {
+                status: 200,
+                body: """
+{
+  "model": "gpt-6-luna",
+  "answers": [
+    {"name":"intent","choice":"chart","confidence":0.97,"probabilities":[{"value": "chart", "probability": 0.97}, {"value": "dashboard", "probability": 0.03}]},
+    {"name":"objective","choice":"clear","confidence":0.96,"probabilities":[{"value": "clear", "probability": 0.96}, {"value": "needs_definition", "probability": 0.04}]},
+    {"name":"x","choice":"continent","confidence":0.99,"probabilities":[{"value": "continent", "probability": 0.99}, {"value": "none", "probability": 0.01}]},
+    {"name":"y","choice":"life_exp","confidence":0.98,"probabilities":[{"value": "life_exp", "probability": 0.98}, {"value": "rows", "probability": 0.02}]},
+    {"name":"aggregation","choice":"mean","confidence":0.95,"probabilities":[{"value": "mean", "probability": 0.95}, {"value": "sum", "probability": 0.05}]},
+    {"name":"chart_type","choice":"bar","confidence":0.94,"probabilities":[{"value": "bar", "probability": 0.94}, {"value": "line", "probability": 0.06}]}
+  ]
+}
+""",
+            }
+        }
+        net_curl.HttpResponse {
+            status: 200,
+            body: "{\"output_text\":\"Average life expectancy varies markedly across continents.\"}",
+        }
+    }
+}
+
+layer MockWrongModel: net_curl.HttpClient {
+    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        net_curl.HttpResponse {
+            status: 200,
+            body: "{\"model\":\"gpt-4-legacy\",\"results\":[]}",
+        }
+    }
+}
+
+test "decisions validator enforces gpt-6-luna model and probability bounds" {
+    let good = """
+{
+  "model": "gpt-6-luna-2026-10-01",
+  "results": [
+    {"name":"col_0","choice":"metric","confidence":0.92,"probabilities":[{"value": "metric", "probability": 0.92}, {"value": "unknown", "probability": 0.08}]}
+  ]
+}
+"""
+    let parsed = parse_and_validate_decisions(good, ["col_0"])?
+    let .Some(ans) = parsed.lookup("col_0") else { assert false; return }
+    assert ans.choice == "metric"
+    assert ans.confidence == 0.92
+
+    let bad_model = "{\"model\":\"gpt-5\",\"results\":[{\"name\":\"col_0\",\"choice\":\"metric\",\"confidence\":0.9}]}"
+    assert (try parse_and_validate_decisions(bad_model, ["col_0"])).is_err()
+
+    let bad_prob = "{\"model\":\"gpt-6-luna\",\"results\":[{\"name\":\"col_0\",\"choice\":\"metric\",\"confidence\":1.5}]}"
+    assert (try parse_and_validate_decisions(bad_prob, ["col_0"])).is_err()
+}
+
+test "plan_question uses Decisions API cleanly and validates against real gapminder schema" {
+    provide { duckdb.Native, std.sys.Host, MockDecisionsOk } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { enabled: true, api_key: "sk-test-only" }
+        let body = build_query_decisions_payload(meta, "question", false)
+        let payload = std.json.Cursor.new(std.bytes.of_str(body))
+        let questions = payload.field("questions")?
+        let .Some(first) = questions.next_elem()? else { assert false; return }
+        assert first.field("instructions")?.as_str()?.len() > 0
+        let choices = first.field("choices")?
+        let .Some(option) = choices.next_elem()? else { assert false; return }
+        assert option.field("value")?.as_str()? == "chart"
+        let planned = plan_question(cfg, meta.clone(), "Average life expectancy by continent", [], [])
+        assert planned.kind == "chart"
+        assert planned.backend == "decisions"
+        let .Some(q) = planned.query else { assert false; return }
+        assert q.x_axis_key == "continent"
+        assert q.y_axis_keys.len() == 1 && q.y_axis_keys[0] == "life_exp"
+        assert q.aggregation == .Mean
+
+        // Execute the planned query deterministically in DuckDB
+        let res = ws.aggregate(q)?
+        assert res.points.len() == 5
+
+        // Verify local insight discovery computes real correlation without hallucination
+        let insights = discover_local_insights(mut ws, meta.id.clone())
+        assert insights.len() >= 1
+
+        // Verify dashboard generator builds multi-widget dashboard
+        let dash = generate_dashboard_queries(meta)
+        assert dash.len() >= 3
+    }
+}
+
+test "offline planner works with zero API key and routes statistical experiments" {
+    provide { duckdb.Native, std.sys.Host, MockWrongModel } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let off = AiConfig { enabled: false, api_key: "" }
+        let p1 = plan_question(off, meta.clone(), "average life_exp by continent", [], [])
+        assert p1.kind == "chart"
+        assert p1.backend == "local"
+
+        let p2 = plan_question(off, meta, "Run linear regression predicting life_exp from gdp_percap", [], [])
+        assert p2.kind == "experiment"
+        assert p2.intent == .StatisticalExperiment
+    }
+}
+
+layer MockContextPlanner: net_curl.HttpClient {
+    fn send(req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        if !req.body.contains("prior question") || req.body.contains("Afghanistan") {
+            return net_curl.HttpResponse { status: 400, body: "{}" }
+        }
+        if req.url.ends_with("/decisions") {
+            return net_curl.HttpResponse { status: 503, body: "{}" }
+        }
+        let answer = "{\"x\":\"continent\",\"y\":\"life_exp\",\"aggregation\":\"mean\",\"chart\":\"bar\"}"
+        net_curl.HttpResponse { status: 200, body: "{\"output_text\":${std.json.encode(answer)}}" }
+    }
+}
+
+test "Responses fallback uses online history and validates a structured plan without sending sample rows" {
+    provide { duckdb.Native, std.sys.Host, MockContextPlanner } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { enabled: true, api_key: "test-only" }
+        let plan = plan_in_context(cfg, meta, "compare them", [], [ConversationTurn { role: "user", text: "prior question" }], .None)
+        assert plan.backend == "responses"
+        let .Some(q) = plan.query else { assert false; return }
+        assert q.y_axis_keys[0] == "life_exp" && q.aggregation == .Mean
+        let chart = ws.aggregate(q)?
+        assert chart.points.len() == 5
+    }
+}

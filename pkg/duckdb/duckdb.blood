@@ -1,0 +1,308 @@
+namespace duckdb
+
+/// Logical column type returned by DuckDB.
+@derive(Copy, Eq, Show)
+pub enum ColKind {
+    Null
+    Bool
+    Int64
+    UInt64
+    Double
+    Text
+    Date
+    Timestamp
+}
+
+/// Error returned by native DuckDB operations.
+@derive(Eq, Show)
+pub struct DuckError {
+    pub message: str
+}
+
+/// Typed bind parameter for prepared SQL statements.
+@derive(Eq, Show)
+pub enum Param {
+    Null
+    Str(str)
+    Int(i64)
+    Float(f64)
+}
+
+/// Configuration for opening a native DuckDB database.
+pub struct OpenConfig {
+    pub path: str = ""
+    pub memory_limit: str = "128MB"
+    pub threads: u64 = 4
+    pub spill_dir: str = ""
+}
+
+/// Native DuckDB C shim FFI boundary.
+pub extern service Native {
+    priv fn open(
+        path: [u8],
+        mem_limit: [u8],
+        threads: u64,
+        spill_dir: [u8],
+        mut err: [u8],
+        mut err_len: u64,
+    ) -> Option<std.ffi.MutPtr<u8>> = "tracer_duckdb_open"
+
+    priv fn close(handle: std.ffi.MutPtr<u8>) = "tracer_duckdb_close"
+
+    priv fn exec(
+        handle: std.ffi.MutPtr<u8>,
+        sql: [u8],
+        mut err: [u8],
+        mut err_len: u64,
+    ) -> i32 = "tracer_duckdb_exec"
+
+    priv fn query(
+        handle: std.ffi.MutPtr<u8>,
+        sql: [u8],
+        mut err: [u8],
+        mut err_len: u64,
+    ) -> Option<std.ffi.MutPtr<u8>> = "tracer_duckdb_query"
+
+    priv fn prepare(
+        handle: std.ffi.MutPtr<u8>,
+        sql: [u8],
+        mut err: [u8],
+        mut err_len: u64,
+    ) -> Option<std.ffi.MutPtr<u8>> = "tracer_duckdb_prepare"
+
+    priv fn bind_str(stmt: std.ffi.MutPtr<u8>, idx: u64, val: [u8]) -> i32 = "tracer_duckdb_bind_str"
+    priv fn bind_i64(stmt: std.ffi.MutPtr<u8>, idx: u64, val: i64) -> i32 = "tracer_duckdb_bind_i64"
+    priv fn bind_f64(stmt: std.ffi.MutPtr<u8>, idx: u64, val: f64) -> i32 = "tracer_duckdb_bind_f64"
+    priv fn bind_null(stmt: std.ffi.MutPtr<u8>, idx: u64) -> i32 = "tracer_duckdb_bind_null"
+
+    priv fn exec_prepared(
+        stmt: std.ffi.MutPtr<u8>,
+        mut err: [u8],
+        mut err_len: u64,
+    ) -> Option<std.ffi.MutPtr<u8>> = "tracer_duckdb_exec_prepared"
+
+    priv fn destroy_stmt(stmt: std.ffi.MutPtr<u8>) = "tracer_duckdb_destroy_stmt"
+
+    priv fn res_col_count(res: std.ffi.MutPtr<u8>) -> u64 = "tracer_duckdb_res_col_count"
+    priv fn res_row_count(res: std.ffi.MutPtr<u8>) -> u64 = "tracer_duckdb_res_row_count"
+    priv fn res_col_name(res: std.ffi.MutPtr<u8>, col: u64, mut out: [u8], mut out_len: u64) -> i32 = "tracer_duckdb_res_col_name"
+    priv fn res_col_type(res: std.ffi.MutPtr<u8>, col: u64) -> i32 = "tracer_duckdb_res_col_type"
+    priv fn res_cell_is_null(res: std.ffi.MutPtr<u8>, col: u64, row: u64) -> i32 = "tracer_duckdb_res_cell_is_null"
+    priv fn res_cell_i64(res: std.ffi.MutPtr<u8>, col: u64, row: u64) -> i64 = "tracer_duckdb_res_cell_i64"
+    priv fn res_cell_f64(res: std.ffi.MutPtr<u8>, col: u64, row: u64) -> f64 = "tracer_duckdb_res_cell_f64"
+    priv fn res_cell_str(res: std.ffi.MutPtr<u8>, col: u64, row: u64, mut out: [u8], mut out_len: u64) -> i32 = "tracer_duckdb_res_cell_str"
+    priv fn res_copy_f64_col(res: std.ffi.MutPtr<u8>, col: u64, mut vals: [f64], mut valid: [u8]) -> u64 = "tracer_duckdb_res_copy_f64_col"
+    priv fn res_free(res: std.ffi.MutPtr<u8>) = "tracer_duckdb_res_free"
+    priv fn version(mut out: [u8], mut out_len: u64) -> i32 = "tracer_duckdb_version"
+    priv fn peak_rss_bytes() -> u64 = "tracer_duckdb_peak_rss_bytes"
+}
+
+priv fn decode_buf(buf: Vec<u8>, n: u64) -> str {
+    let take = if n > buf.len() { buf.len() } else { n }
+    let slice = buf.slice(0, take)
+    std.text.from_utf8(slice) ?? ""
+}
+
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    for _ in 0..n { v.push(0u8) }
+    move v
+}
+
+priv fn map_kind(code: i32) -> ColKind {
+    match code {
+        1 => .Bool
+        2 => .Int64
+        3 => .UInt64
+        4 => .Double
+        6 => .Date
+        7 => .Timestamp
+        5 => .Text
+        _ => .Null
+    }
+}
+
+/// Returns the linked DuckDB library version string (e.g. "v1.5.6").
+pub fn library_version() -> str needs { Native } {
+    let buf = alloc_zero_bytes(64)
+    let len: u64 = 0
+    let _ = Native.version(mut buf, mut len)
+    decode_buf(buf, len)
+}
+
+/// Returns process peak RSS in bytes via OS `getrusage`.
+pub fn peak_rss_bytes() -> u64 needs { Native } {
+    Native.peak_rss_bytes()
+}
+
+/// Linear handle to an open native DuckDB database & connection.
+pub linear struct Database {
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// Linear handle to a materialized columnar DuckDB query result.
+pub linear struct QueryResult {
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// Open a DuckDB database (empty `path` opens `:memory:`).
+pub fn Database.open(cfg: OpenConfig) -> Database needs { Native } fails { DuckError } {
+    let err = alloc_zero_bytes(1024)
+    let err_len: u64 = 0
+    let p_bytes = std.bytes.of_str(cfg.path)
+    let m_bytes = std.bytes.of_str(cfg.memory_limit)
+    let s_bytes = std.bytes.of_str(cfg.spill_dir)
+    let opt_h = Native.open(p_bytes, m_bytes, cfg.threads, s_bytes, mut err, mut err_len)
+    let .Some(h) = opt_h else {
+        fail DuckError { message: decode_buf(err, err_len) }
+    }
+    Database { handle: h }
+}
+
+/// Close and free the DuckDB database connection.
+pub fn Database.close(move db: Database) needs { Native } {
+    let Database { handle } = move db
+    Native.close(handle)
+}
+
+/// Execute DDL/DML SQL without materializing rows.
+pub fn Database.exec(db: Database, sql: str) needs { Native } fails { DuckError } {
+    let err = alloc_zero_bytes(2048)
+    let err_len: u64 = 0
+    let s_bytes = std.bytes.of_str(sql)
+    let rc = Native.exec(db.handle, s_bytes, mut err, mut err_len)
+    if rc != 0 {
+        fail DuckError { message: decode_buf(err, err_len) }
+    }
+}
+
+/// Run a SQL query and materialize typed columns.
+pub fn Database.query(db: Database, sql: str) -> QueryResult needs { Native } fails { DuckError } {
+    let err = alloc_zero_bytes(2048)
+    let err_len: u64 = 0
+    let s_bytes = std.bytes.of_str(sql)
+    let opt_r = Native.query(db.handle, s_bytes, mut err, mut err_len)
+    let .Some(r) = opt_r else {
+        fail DuckError { message: decode_buf(err, err_len) }
+    }
+    QueryResult { handle: r }
+}
+
+/// Run a parameterized SQL query with 1-based `?` placeholders.
+pub fn Database.query_params(db: Database, sql: str, params: [Param]) -> QueryResult needs { Native } fails { DuckError } {
+    let err = alloc_zero_bytes(2048)
+    let err_len: u64 = 0
+    let s_bytes = std.bytes.of_str(sql)
+    let opt_stmt = Native.prepare(db.handle, s_bytes, mut err, mut err_len)
+    let .Some(stmt) = opt_stmt else {
+        fail DuckError { message: decode_buf(err, err_len) }
+    }
+    defer Native.destroy_stmt(stmt)
+    for i in 0..params.len() {
+        let idx = i + 1
+        let rc = match params[i] {
+            .Null => Native.bind_null(stmt, idx)
+            .Str(v) => Native.bind_str(stmt, idx, std.bytes.of_str(v))
+            .Int(v) => Native.bind_i64(stmt, idx, v)
+            .Float(v) => Native.bind_f64(stmt, idx, v)
+        }
+        if rc != 0 {
+            fail DuckError { message: "failed to bind parameter ${idx}" }
+        }
+    }
+    let opt_r = Native.exec_prepared(stmt, mut err, mut err_len)
+    let .Some(r) = opt_r else {
+        fail DuckError { message: decode_buf(err, err_len) }
+    }
+    QueryResult { handle: r }
+}
+
+pub fn QueryResult.col_count(res: QueryResult) -> u64 needs { Native } {
+    Native.res_col_count(res.handle)
+}
+
+pub fn QueryResult.row_count(res: QueryResult) -> u64 needs { Native } {
+    Native.res_row_count(res.handle)
+}
+
+pub fn QueryResult.col_kind(res: QueryResult, col: u64) -> ColKind needs { Native } {
+    map_kind(Native.res_col_type(res.handle, col))
+}
+
+pub fn QueryResult.col_name(res: QueryResult, col: u64) -> str needs { Native } {
+    let buf = alloc_zero_bytes(256)
+    let need: u64 = 0
+    let rc = Native.res_col_name(res.handle, col, mut buf, mut need)
+    if rc == 1 && need > 0 {
+        let big = alloc_zero_bytes(need)
+        let n2: u64 = 0
+        let _ = Native.res_col_name(res.handle, col, mut big, mut n2)
+        return decode_buf(big, n2)
+    }
+    decode_buf(buf, need)
+}
+
+pub fn QueryResult.is_null(res: QueryResult, col: u64, row: u64) -> bool needs { Native } {
+    Native.res_cell_is_null(res.handle, col, row) != 0
+}
+
+pub fn QueryResult.get_i64(res: QueryResult, col: u64, row: u64) -> i64 needs { Native } {
+    Native.res_cell_i64(res.handle, col, row)
+}
+
+pub fn QueryResult.get_f64(res: QueryResult, col: u64, row: u64) -> f64 needs { Native } {
+    Native.res_cell_f64(res.handle, col, row)
+}
+
+pub fn QueryResult.get_str(res: QueryResult, col: u64, row: u64) -> str needs { Native } {
+    if res.is_null(col, row) {
+        return ""
+    }
+    let buf = alloc_zero_bytes(256)
+    let need: u64 = 0
+    let rc = Native.res_cell_str(res.handle, col, row, mut buf, mut need)
+    if rc == 1 && need > 0 {
+        let big = alloc_zero_bytes(need)
+        let n2: u64 = 0
+        let _ = Native.res_cell_str(res.handle, col, row, mut big, mut n2)
+        return decode_buf(big, n2)
+    }
+    decode_buf(buf, need)
+}
+
+/// Bulk-extract all non-null numeric values from a column into a `Vec<f64>`.
+pub fn QueryResult.extract_f64_nonnull(res: QueryResult, col: u64) -> Vec<f64> needs { Native } {
+    let n = res.row_count()
+    let vals = Vec.with_capacity<f64>(n)
+    let valid = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        vals.push(0.0)
+        valid.push(0u8)
+    }
+    let copied = Native.res_copy_f64_col(res.handle, col, mut vals, mut valid)
+    let out = Vec.with_capacity<f64>(copied)
+    for i in 0..copied {
+        if valid[i] != 0 {
+            out.push(vals[i])
+        }
+    }
+    move out
+}
+
+/// Free the materialized query result.
+pub fn QueryResult.close(move res: QueryResult) needs { Native } {
+    let QueryResult { handle } = move res
+    Native.res_free(handle)
+}
+
+/// Quote a SQL identifier safely by doubling internal `"` characters.
+pub fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+/// Quote a SQL string literal safely by doubling internal `'` characters.
+pub fn quote_literal(val: str) -> str {
+    let escaped = val.replace("'", "''")
+    "'${escaped}'"
+}

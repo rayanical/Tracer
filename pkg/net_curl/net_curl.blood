@@ -1,0 +1,92 @@
+namespace net_curl
+
+@derive(Eq, Show)
+pub struct HttpError {
+    pub message: str
+}
+
+pub struct HttpRequest {
+    pub method: str = "POST"
+    pub url: str
+    pub headers: Vec<str> = []
+    pub body: str = ""
+    pub timeout_ms: u64 = 15000
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u64
+    pub body: str
+}
+
+/// Native audited libcurl C shim boundary.
+pub extern service CurlNative {
+    priv fn request(
+        method: [u8],
+        url: [u8],
+        headers_nl: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        mut err: [u8],
+        mut err_len: u64,
+    ) -> Option<std.ffi.MutPtr<u8>> = "tracer_curl_request"
+
+    priv fn resp_status(resp: std.ffi.MutPtr<u8>) -> i64 = "tracer_curl_resp_status"
+    priv fn resp_len(resp: std.ffi.MutPtr<u8>) -> u64 = "tracer_curl_resp_len"
+    priv fn resp_copy(resp: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "tracer_curl_resp_copy"
+    priv fn resp_free(resp: std.ffi.MutPtr<u8>) = "tracer_curl_resp_free"
+    priv fn version(mut out: [u8], mut out_len: u64) -> i32 = "tracer_curl_version"
+}
+
+/// Abstract HTTPS transport service so AI modules test deterministically without live sockets.
+pub service HttpClient {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError }
+}
+
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    for _ in 0..n { v.push(0u8) }
+    move v
+}
+
+priv fn decode_buf(buf: Vec<u8>, n: u64) -> str {
+    let take = if n > buf.len() { buf.len() } else { n }
+    let slice = buf.slice(0, take)
+    std.text.from_utf8(slice) ?? ""
+}
+
+/// Live audited HTTPS client backed by OS libcurl (TLS 1.2+, full cert verification).
+pub layer Live: HttpClient needs { CurlNative } {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        let joined_hdrs = std.text.join(req.headers, "\n")
+        let err = alloc_zero_bytes(1024)
+        let err_len: u64 = 0
+        let opt_h = CurlNative.request(
+            std.bytes.of_str(req.method),
+            std.bytes.of_str(req.url),
+            std.bytes.of_str(joined_hdrs),
+            std.bytes.of_str(req.body),
+            req.timeout_ms,
+            mut err,
+            mut err_len,
+        )
+        let .Some(h) = opt_h else {
+            fail HttpError { message: decode_buf(err, err_len) }
+        }
+        defer CurlNative.resp_free(h)
+        let status = CurlNative.resp_status(h).to_u64()
+        let n = CurlNative.resp_len(h)
+        let out = alloc_zero_bytes(n)
+        let copied = CurlNative.resp_copy(h, mut out)
+        let body = decode_buf(out, copied)
+        HttpResponse { status, body }
+    }
+}
+
+/// Return linked libcurl + TLS backend version string.
+pub fn curl_version() -> str needs { CurlNative } {
+    let buf = alloc_zero_bytes(256)
+    let len: u64 = 0
+    let _ = CurlNative.version(mut buf, mut len)
+    decode_buf(buf, len)
+}

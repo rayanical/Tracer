@@ -1,0 +1,99 @@
+{
+  "system": "Analytico Legacy (Python 3.14 + FastAPI + DuckDB 1.5.6 + Next.js 16)",
+  "startup_backend_only": {
+    "runs": 5,
+    "median_ms": 671.23,
+    "range_ms": [
+      669.2,
+      693.03
+    ],
+    "median_rss_mib": 133.08
+  },
+  "runtime_footprint_mb": {
+    "python_venv_mb": 140.7,
+    "backend_src_mb": 3.85,
+    "frontend_src_no_node_modules_mb": 0.53
+  },
+  "workloads": {
+    "gapminder": {
+      "runs": 5,
+      "rows": 1704,
+      "columns": 6,
+      "file_size_mb": 0.078,
+      "ingest_median_ms": 158.93,
+      "ingest_range_ms": [
+        157.54,
+        160.78
+      ],
+      "query_cold_median_ms": 0.92,
+      "query_warm_median_ms": 0.029,
+      "peak_rss_median_mib": 167.25,
+      "chart_points": 5,
+      "checksum": 319.8189
+    },
+    "small_10k": {
+      "runs": 5,
+      "rows": 10000,
+      "columns": 5,
+      "file_size_mb": 0.279,
+      "ingest_median_ms": 192.95,
+      "ingest_range_ms": [
+        192.08,
+        220.47
+      ],
+      "query_cold_median_ms": 1.22,
+      "query_warm_median_ms": 0.032,
+      "peak_rss_median_mib": 168.64,
+      "chart_points": 10,
+      "checksum": 4997545.0
+    },
+    "wide_10k_50c": {
+      "runs": 5,
+      "rows": 10000,
+      "columns": 50,
+      "file_size_mb": 1.949,
+      "ingest_median_ms": 494.07,
+      "ingest_range_ms": [
+        489.91,
+        500.32
+      ],
+      "query_cold_median_ms": 1.5,
+      "query_warm_median_ms": 0.032,
+      "peak_rss_median_mib": 204.67,
+      "chart_points": 10,
+      "checksum": 4997545.0
+    },
+    "medium_100k": {
+      "runs": 5,
+      "rows": 100000,
+      "columns": 10,
+      "file_size_mb": 4.641,
+      "ingest_median_ms": 543.75,
+      "ingest_range_ms": [
+        530.51,
+        654.04
+      ],
+      "query_cold_median_ms": 3.69,
+      "query_warm_median_ms": 0.031,
+      "peak_rss_median_mib": 207.88,
+      "chart_points": 10,
+      "checksum": 49979950.0
+    },
+    "million_1m": {
+      "runs": 5,
+      "rows": 1000000,
+      "columns": 5,
+      "file_size_mb": 27.859,
+      "ingest_median_ms": 1788.35,
+      "ingest_range_ms": [
+        1536.33,
+        2175.09
+      ],
+      "query_cold_median_ms": 3.64,
+      "query_warm_median_ms": 0.036,
+      "peak_rss_median_mib": 263.02,
+      "chart_points": 10,
+      "checksum": 500249500.0
+    }
+  }
+}

@@ -1,0 +1,383 @@
+namespace tracer
+
+@derive(std.Json)
+pub struct ChatTurn {
+    pub prompt: str
+    pub answer: str
+    pub backend: str
+}
+
+@derive(std.Json)
+pub struct Checkpoint {
+    pub query: engine.AggregateQuery
+    pub dashboard: viz.DashboardLayout
+    pub depth: u64
+    pub transforms: Vec<engine.TransformOp>
+}
+
+@derive(std.Json)
+pub struct Analysis {
+    pub id: str
+    pub title: str
+    pub source: str
+    pub views: Vec<engine.AggregateQuery> = []
+    pub turns: Vec<ChatTurn>
+    pub state: Checkpoint
+    pub notebook: sandbox.ExperimentNotebook
+}
+
+priv fn reset_thread(mut s: AppState) {
+    s.combine_open = false
+    s.turns = []
+    s.analysis_idx = .None
+    s.chat_open = false
+    s.prompt_field.set("")
+    s.filter_field.set("")
+    s.past = []
+    s.future = []
+    s.last_explanation = ""
+    s.notebook.cells = []
+}
+
+priv fn snapshot(s: AppState) -> Option<Checkpoint> {
+    let .Some(m) = s.active_meta() else { return .None }
+    let .Some(q) = s.current_query else { return .None }
+    .Some(Checkpoint { query: q.clone(), dashboard: s.dashboard.clone(), depth: m.transforms.len(), transforms: m.transforms.clone() })
+}
+
+priv fn save_analysis(mut s: AppState) needs { sql.Db, std.sys.Clock } {
+    let .Some(m) = s.active_meta() else { return }
+    let .Some(point) = snapshot(s) else { return }
+    let i = s.analysis_idx ?? s.analyses.len()
+    let title = if !s.turns.is_empty() { s.turns[0].prompt.clone() } else { point.query.title.clone() }
+    let id = if i < s.analyses.len() { s.analyses[i].id.clone() } else { "analysis_${std.sys.Clock.now()}_${i}" }
+    let views: Vec<engine.AggregateQuery> = []
+    if i < s.analyses.len() { views = s.analyses[i].views.clone() }
+    if views.is_empty() || std.json.encode(views[views.len() - 1]) != std.json.encode(point.query) {
+        views.push(point.query.clone())
+    }
+    let item = Analysis { views: move views, id: id.clone(), title, source: m.source_path.clone(), turns: s.turns.clone(), state: move point, notebook: s.notebook.clone() }
+    if i == s.analyses.len() { s.analyses.push(move item) } else { s.analyses[i] = move item }
+    s.analysis_idx = .Some(i)
+    let record = engine.StoredNotebook {
+        id, title: s.analyses[i].title.clone(), dataset_id: m.id.clone(),
+        cells_json: std.json.encode(s.analyses[i]), updated_at: std.sys.Clock.now().to_i64(),
+    }
+    let saved = try engine.save_notebook(record)
+    if saved is .Err(_) { s.set_status("Could not save this analysis locally.", true) }
+}
+
+priv fn load_analyses(mut s: AppState) needs { sql.Db } {
+    let records = engine.list_notebooks() catch { _ => return }
+    for rec in records {
+        if !rec.id.starts_with("analysis_") { continue }
+        let parsed = try std.json.decode<Analysis>(rec.cells_json)
+        if parsed is .Ok(a) { s.analyses.push(move a) }
+    }
+}
+
+priv fn restore_point(mut ws: engine.Workspace, mut s: AppState, point: Checkpoint) needs { duckdb.Native } {
+    let .Some(meta) = s.active_meta() else { return }
+    let q = point.query.clone()
+    q.dataset_id = meta.id.clone()
+    s.active_filters = q.filters.clone()
+    s.current_query = .Some(move q)
+    s.dashboard = point.dashboard.clone()
+    for i in 0..s.dashboard.widgets.len() {
+        if s.dashboard.widgets[i].query.dataset_id == point.query.dataset_id { s.dashboard.widgets[i].query.dataset_id = meta.id.clone() }
+    }
+    s.table_offset = 0
+    s.table_sort_col = ""
+    s.last_explanation = ""
+    s.tab = .Explore
+    refresh_active_views(mut ws, mut s)
+}
+
+priv fn reopen(mut ws: engine.Workspace, mut s: AppState, i: u64) needs { duckdb.Native } {
+    if i >= s.analyses.len() { return }
+    let a = s.analyses[i].clone()
+    for j in 0..s.datasets.len() {
+        let m = s.datasets[j].clone()
+        if m.source_path != a.source || (a.source.is_empty() && m.id != a.state.query.dataset_id) { continue }
+        if std.json.encode(m.transforms) != std.json.encode(a.state.transforms) {
+            let replay = try ws.restore_steps(m.id.clone(), a.state.transforms.clone())
+            if replay is .Err(e) { s.set_status("Cannot restore the saved steps: ${e.message}", true); return }
+            s.datasets = ws.datasets.clone()
+        }
+        reset_thread(mut s)
+        s.active_idx = .Some(j)
+        s.analysis_idx = .Some(i)
+        s.turns = a.turns.clone()
+        s.chat_open = !s.turns.is_empty()
+        s.notebook = a.notebook.clone()
+        s.notebook.dataset_id = m.id.clone()
+        s.insights = ai.discover_local_insights(mut ws, m.id.clone())
+        restore_point(mut ws, mut s, a.state)
+        return
+    }
+    s.set_status("Reopen the source dataset before opening this analysis.", true)
+}
+
+priv fn navigate_history(mut ws: engine.Workspace, mut s: AppState, redo: bool) needs { duckdb.Native } {
+    let .Some(now) = snapshot(s) else { return }
+    let dest = if redo { s.future.try_pop() } else { s.past.try_pop() }
+    let .Some(point) = move dest else { s.set_status("No further changes in this analysis.", false); return }
+    if now.depth != point.depth {
+        let changed = if now.depth > point.depth { try ws.undo_transform(now.query.dataset_id.clone()) } else { try ws.redo_transform(now.query.dataset_id.clone()) }
+        if changed is .Err(e) {
+            if redo { s.future.push(move point) } else { s.past.push(move point) }
+            s.set_status(e.message, true)
+            return
+        }
+        s.datasets = ws.datasets.clone()
+        s.insights = ai.discover_local_insights(mut ws, now.query.dataset_id.clone())
+    }
+    if redo { s.past.push(move now) } else { s.future.push(move now) }
+    restore_point(mut ws, mut s, point)
+    s.set_status(if redo { "Redid the change." } else { "Undid the change." }, false)
+}
+
+priv fn apply_filter(mut ws: engine.Workspace, mut s: AppState, text: str) needs { duckdb.Native } {
+    let .Some(m) = s.active_meta() else { return }
+    let .Some(f) = parse_filter(m, text) else {
+        s.set_status("Use a column and value, for example continent != Europe.", true)
+        return
+    }
+    let filters = s.active_filters.clone()
+    filters.push(move f)
+    let page = try ws.fetch_page(m.id.clone(), 0, 1, filters, "", false)
+    if page is .Err(e) { s.set_status(e.message, true); return }
+    s.active_filters = move filters
+    s.table_offset = 0
+    s.filter_field.set("")
+    refresh_active_views(mut ws, mut s)
+    if s.table_page is .Some(p) { s.set_status("${text} · ${p.total_rows} matching rows", false) }
+}
+
+priv fn chart_answer(s: AppState) -> str {
+    let .Some(ch) = s.current_chart else { return "No chart is available." }
+    if !ch.answer_text.is_empty() { return ch.answer_text.clone() }
+    if ch.points.is_empty() { return "No matching rows. Try changing the filter." }
+    let parts: Vec<str> = []
+    for pt in ch.points {
+        if parts.len() == 3 { break }
+        if !pt.values.is_empty() { parts.push("${pt.label}: ${viz.format_compact(pt.values[0], .Number)}") }
+    }
+    "${ch.title} · ${ch.total_matched_rows} matching rows. ${std.text.join(parts, " · ")}"
+}
+
+pub fn handle_msg(
+    mut ws: engine.Workspace,
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+) needs {
+    duckdb.Native,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    sql.Db,
+    std.tasks.Tasks,
+    net_curl.HttpClient,
+    ui.desktop.Host,
+    ui.desktop.CredentialHost,
+} {
+    if msg is .ChartHover { idx } { s.hover_point = idx; return }
+    if msg is .PromptChanged(_) || msg is .FilterChanged(_) || msg is .PaletteQueryChanged(_) || msg is .PyCodeChanged(_) || msg is .ApiKeyInputChanged(_) || msg is .CalcNameChanged(_) || msg is .CalcExprChanged(_) {
+        apply_action(mut ws, mut s, move msg, mut cmds)
+        return
+    }
+    if msg is .SetChartType(_) || msg is .SetAggregation(_) || msg is .CycleXAxis || msg is .CycleYAxis || msg is .ApplyFilter || msg is .ClearFilters { s.last_explanation = "" }
+    if msg is .OpenAnalysis(_) || msg is .NewAnalysis || msg is .SelectDataset(_) {
+        apply_action(mut ws, mut s, move msg, mut cmds)
+        return
+    }
+    let before = snapshot(s)
+    let old_idx = s.analysis_idx
+    let old_count = s.turns.len()
+    let past_len = s.past.len()
+    let future_len = s.future.len()
+    let cells = s.notebook.cells.len()
+    match move msg {
+        .SubmitPrompt => submit(mut ws, mut s, mut cmds)
+        .ApplySuggestion(text) => {
+            s.prompt_field.set(text)
+            submit(mut ws, mut s, mut cmds)
+        }
+        other => apply_action(mut ws, mut s, move other, mut cmds)
+    }
+    let .Some(now) = snapshot(s) else { return }
+    let .Some(prev) = move before else { return }
+    if prev.query.dataset_id != now.query.dataset_id || old_idx != s.analysis_idx {
+        if s.analysis_idx is .None && !s.turns.is_empty() { save_analysis(mut s) }
+        return
+    }
+    let changed = std.json.encode(prev) != std.json.encode(now)
+
+    if changed && past_len == s.past.len() && future_len == s.future.len() {
+        s.past.push(prev.clone())
+        s.future = []
+    }
+    if changed && std.json.encode(prev.dashboard) != std.json.encode(now.dashboard) {
+        let _ = try engine.save_dashboard(engine.StoredDashboard {
+            id: s.dashboard.id.clone(), name: s.dashboard.name.clone(),
+            layout_json: std.json.encode(s.dashboard), updated_at: (std.sys.Clock.now() / 1_000_000_000u64).to_i64(),
+        })
+    }
+    if changed || old_count != s.turns.len() || cells != s.notebook.cells.len() { save_analysis(mut s) }
+}
+
+priv fn submit(
+    mut ws: engine.Workspace,
+    mut s: AppState,
+    mut cmds: ui.Cmds<Msg>,
+) needs {
+    duckdb.Native,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    sql.Db,
+    std.tasks.Tasks,
+    net_curl.HttpClient,
+    ui.desktop.Host,
+    ui.desktop.CredentialHost,
+} {
+    let text = s.prompt_field.value.trim()
+    if text.is_empty() { return }
+    if text == "import" || text == "import a file" {
+        s.prompt_field.set("")
+        apply_action(mut ws, mut s, .OpenImportDialog, mut cmds)
+        return
+    }
+    let .Some(meta) = s.active_meta() else { s.set_status("Import a dataset first.", true); return }
+    let qtext = text.clone()
+    s.prompt_field.set("")
+    s.set_status("", false)
+    s.last_explanation = ""
+    s.last_backend = "local"
+    let action = route_request(s, qtext)
+    let lower = ai.to_lower_ascii(qtext)
+    if action is .None && (lower.starts_with("why ") || lower.starts_with("explain") || lower == "what does this mean?") {
+        if s.current_chart is .Some(ch) {
+            s.set_status("${chart_answer(s)} Calculated using ${engine.agg_label(ch.aggregation)} across ${ch.total_matched_rows} rows. A comparison alone cannot establish a cause.", false)
+            s.show_query = true
+        }
+    } else if action is .None {
+        let history: Vec<ai.ConversationTurn> = []
+        for i in 0..s.turns.len() {
+            if i + 6 >= s.turns.len() && s.turns[i].backend != "local" { history.push(ai.ConversationTurn { role: "user", text: s.turns[i].prompt.clone() }) }
+        }
+        if s.current_query is .Some(q) {
+            history.push(ai.ConversationTurn { role: "workspace", text: "Grouping: ${q.x_axis_key}. Metrics: ${std.text.join(q.y_axis_keys, ", ")}. Aggregation: ${engine.agg_label(q.aggregation)}. Active filters: ${s.active_filters.len()}." })
+        }
+        let plan = ai.plan_in_context(s.ai_config, meta, qtext, s.active_filters, history, s.current_query)
+        s.last_backend = plan.backend.clone()
+        if plan.audit is .Some(a) { s.audit_log.push(a.clone()) }
+        if plan.kind == "tool" {
+            action = match plan.tool {
+                "forecast" => .Some(.RunHoltForecast)
+                "regression" => .Some(.RunOlsRegression)
+                "clustering" => .Some(.RunKMeansCluster)
+                "t_test" => .Some(.RunWelchTTest)
+                "simulation" => .Some(.RunMonteCarlo)
+                "inspect_data" => .Some(.ShowRows)
+                "show_sql" => .Some(.ShowSql)
+                "show_insights" => .Some(.ShowInsights)
+                "pin_chart" => .Some(.PinCurrentChart)
+                "dashboard_history" => .Some(.BuildFromHistory)
+                _ => .None
+            }
+            if action is .None { s.set_status("I couldn't validate that action. Please specify a chart or analysis.", true) }
+        } else if plan.kind == "dashboard" { action = .Some(.AutoGenerateDashboard) }
+        else if plan.kind == "experiment" {
+            s.set_status("Choose regression, clustering, a t-test, a forecast or Monte Carlo.", false)
+            s.tab = .Experiments
+        } else if plan.query is .Some(q) {
+            action = .Some(.RunQuery(q.clone()))
+            s.last_explanation = plan.explanation.clone()
+        } else { s.set_status(plan.clarification, false) }
+    }
+    let count = s.notebook.cells.len()
+    if move action is .Some(cmd) {
+        if cmd is .SelectTab(_) { s.set_status("Opened the requested view.", false) }
+        if cmd is .SetChartType(_) || cmd is .SetAggregation(_) { s.tab = .Explore }
+        if cmd is .ExportCsv || cmd is .ExportPdf || cmd is .ExportSvg || cmd is .ExportPng { s.set_status("Export cancelled.", false) }
+        apply_action(mut ws, mut s, move cmd, mut cmds)
+    }
+    if s.notebook.cells.len() > count {
+        s.tab = .Experiments
+        let cell = s.notebook.cells[s.notebook.cells.len() - 1]
+        s.set_status("${cell.prompt} · ${cell.conclusion}", false)
+    }
+    if s.status_msg.is_empty() && s.current_chart is .Some(ch) && s.current_query is .Some(q) {
+        let _ = try engine.append_history(q.dataset_id.clone(), ch.title.clone(), qtext.clone(), std.json.encode(q), (std.sys.Clock.now() / 1_000_000_000u64).to_i64())
+    }
+    let answer = if !s.status_msg.is_empty() { s.status_msg.clone() } else { chart_answer(s) }
+    s.turns.push(ChatTurn { prompt: qtext, answer, backend: s.last_backend.clone() })
+    s.chat_open = true
+}
+
+// Only schema-derived identifiers enter SQL. Values are always bound.
+priv fn match_value(mut ws: engine.Workspace, mut s: AppState, value: str, exclude: bool) needs { duckdb.Native } {
+    let .Some(meta) = s.active_meta() else { return }
+    let found = ""
+    let literal = ""
+    for col in meta.columns {
+        if col.role != .Categorical && col.role != .Identifier { continue }
+        let key = duckdb.quote_ident(col.key)
+        let table = duckdb.quote_ident(meta.active_table)
+        let res = ws.db.query_params("SELECT DISTINCT ${key} FROM ${table} WHERE lower(CAST(${key} AS VARCHAR)) = lower(?) LIMIT 2", [duckdb.Param.Str(value.clone())]) catch { _ => continue }
+        let n = res.row_count()
+        if n > 0 { literal = res.get_str(0, 0) }
+        res.close()
+        if n > 1 || (n == 1 && !found.is_empty()) { s.set_status("That value is ambiguous. Specify a column with filter column = value.", true); return }
+        if n == 1 { found = col.key.clone() }
+    }
+    if found.is_empty() { s.set_status("No matching category. Specify a column with filter column = value.", true); return }
+    let op = if exclude { "!=" } else { "=" }
+    apply_filter(mut ws, mut s, "${found} ${op} ${literal}")
+}
+
+priv fn shared_keys(left: engine.DatasetMeta, right: engine.DatasetMeta) -> Vec<str> {
+    let keys: Vec<str> = []
+    for a in left.columns {
+        for b in right.columns {
+            if a.key == b.key { keys.push(a.key.clone()); break }
+        }
+    }
+    move keys
+}
+
+priv fn combine(mut ws: engine.Workspace, mut s: AppState, right: u64, key: str, union_rows: bool) needs { duckdb.Native } {
+    let .Some(a) = s.active_meta() else { return }
+    if right >= s.datasets.len() || s.active_idx == .Some(right) { s.set_status("Choose another dataset.", true); return }
+    let b = s.datasets[right].clone()
+    let result = if union_rows {
+        try ws.union_datasets(a.id, b.id, "${a.name} + ${b.name}")
+    } else {
+        let valid = false
+        for k in shared_keys(a, b) { if k == key { valid = true } }
+        if !valid { s.set_status("Select a column present in both datasets.", true); return }
+        try ws.join_datasets(a.id, b.id, key.clone(), key.clone(), .Inner, "${a.name} ⋈ ${b.name}")
+    }
+    match move result {
+        .Err(e) => s.set_status(e.message, true)
+        .Ok(m) => {
+            s.datasets = ws.datasets.clone()
+            reset_thread(mut s)
+            s.active_filters = []
+            s.table_offset = 0
+            s.table_sort_col = ""
+            s.tab = .Explore
+            s.notebook.dataset_id = m.id.clone()
+            s.insights = ai.discover_local_insights(mut ws, m.id.clone())
+            s.active_idx = .Some(s.datasets.len() - 1)
+            s.current_query = .Some(engine.default_chart_query(m.clone()))
+            refresh_active_views(mut ws, mut s)
+            let description = if union_rows { "Appended rows" } else { "Inner join on ${key}" }
+            s.set_status("${description} · ${m.row_count} rows in ${m.name}", false)
+        }
+    }
+}

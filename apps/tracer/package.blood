@@ -1,0 +1,35 @@
+/// Tracer — Standalone Native Blood + Blood UI + DuckDB Desktop Analytics Studio (`tracer.main`).
+Package {
+    name: "tracer"
+    src: "."
+    entry: "tracer.main"
+    deps: [
+        Dep { name: "duckdb", allow_ffi: true, caps: [.Fs, .Env] }
+        Dep { name: "net_curl", allow_ffi: true, caps: [.Net] }
+        Dep { name: "engine", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Db, .Stdio] }
+        Dep { name: "ai", allow_ffi: true, caps: [.Fs, .Env, .Net, .Clock, .Db, .Stdio] }
+        Dep { name: "sandbox", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Db, .Stdio, .Process, .Scheduler] }
+        Dep { name: "viz", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Db, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Fs, .Clock, .Stdio] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "tracer_duckdb_*",
+            "tracer_curl_*",
+            "blood_ui_*",
+        ]
+    }
+    batches: [
+        Batch { name: "state", include: ["apps/tracer/state.blood", "apps/tracer/routing.blood", "apps/tracer/analysis.blood"] }
+        Batch { name: "chart_gpu", include: ["apps/tracer/chart_gpu.blood"] }
+        Batch { name: "views", include: ["apps/tracer/views.blood"] }
+        Batch { name: "tracer", marks: [.Leaf], include: ["apps/tracer/main.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["apps/tracer/*_tests.blood"] }
+    ]
+}

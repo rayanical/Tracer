@@ -1,0 +1,68 @@
+namespace viz
+
+test "chart geometry, hit-testing, and dashboard grid auto-placement" {
+    let res = engine.AggregateResult {
+        dataset_id: "ds_1",
+        title: "Revenue by Region",
+        chart_type: .Bar,
+        points: [
+            engine.ChartPoint { label: "North", values: [120.0] },
+            engine.ChartPoint { label: "South", values: [240.0] },
+            engine.ChartPoint { label: "West", values: [180.0] },
+        ],
+        total_matched_rows: 100,
+    }
+    let pf = compute_plot_frame(res, 640.0, 360.0)
+    let bars = compute_bars(res, pf)
+    assert bars.len() == 3
+    assert bars[1].h > bars[0].h
+
+    let hit = hit_test_chart(res, pf, pf.x + pf.w * 0.5, pf.y + pf.h * 0.5)
+    assert hit is .Some(1u64)
+
+    let dash = DashboardLayout {}
+    dash.add_widget("Chart 1", engine.AggregateQuery { dataset_id: "ds_1", x_axis_key: "region" })
+    dash.add_widget("Chart 2", engine.AggregateQuery { dataset_id: "ds_1", x_axis_key: "year" })
+    dash.add_widget("Chart 3", engine.AggregateQuery { dataset_id: "ds_1", x_axis_key: "cat" })
+    assert dash.widgets.len() == 3
+    assert dash.widgets[0].row == 0 && dash.widgets[0].col == 0
+    assert dash.widgets[1].row == 0 && dash.widgets[1].col == 6
+    assert dash.widgets[2].row == 1 && dash.widgets[2].col == 0
+    dash.swap_widgets(0, 1)
+    assert dash.widgets[0].col == 6 && dash.widgets[1].col == 0
+}
+
+test "native SVG, PNG (pkg/image), and PDF 1.4 exporters emit valid real artifacts" {
+    let res = engine.AggregateResult {
+        dataset_id: "ds_1",
+        title: "Life Expectancy by Continent",
+        chart_type: .Bar,
+        aggregation: .Mean,
+        points: [
+            engine.ChartPoint { label: "Oceania", values: [74.3] },
+            engine.ChartPoint { label: "Europe", values: [71.9] },
+            engine.ChartPoint { label: "Africa", values: [48.9] },
+        ],
+        total_matched_rows: 1704,
+    }
+
+    // 1. SVG vector export
+    let svg = render_chart_svg(res.clone(), 640, 400, true)
+    assert svg.starts_with("<svg ")
+    assert svg.contains("#ff4935")
+    assert svg.contains("Life Expectancy by Continent")
+    assert svg.ends_with("</svg>\n")
+
+    // 2. PNG raster export via Blood's pkg/image (check real PNG magic bytes 89 50 4E 47!)
+    let png = render_chart_png(res.clone(), 400, 260, true)?
+    assert png.len() > 100
+    assert png[0] == 0x89u8 && png[1] == 0x50u8 && png[2] == 0x4Eu8 && png[3] == 0x47u8
+
+    // 3. Pure-Blood PDF 1.4 export (check real %PDF-1.4 header, xref, %%EOF!)
+    let pdf = export_report_pdf("Executive Report", "gapminder.csv", [res])
+    let pdf_text = std.text.from_utf8(pdf)?
+    assert pdf_text.starts_with("%PDF-1.4")
+    assert pdf_text.contains("TRACER")
+    assert pdf_text.contains("xref")
+    assert pdf_text.contains("%%EOF")
+}

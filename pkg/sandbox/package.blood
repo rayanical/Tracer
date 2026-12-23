@@ -1,0 +1,18 @@
+/// Tracer Agentic Analysis & Sandboxed Execution Engine (`namespace sandbox`).
+/// Provides deterministic native Blood statistical tests (Welch t-test, OLS regression,
+/// Pearson correlation, Holt forecasting, Monte Carlo simulation, and multi-threaded
+/// `pkg/kmeans` clustering) plus strictly isolated macOS Seatbelt / rlimit Python execution.
+Package {
+    name: "sandbox"
+    src: "."
+    deps: [
+        Dep { name: "engine", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Db, .Stdio] }
+        Dep { name: "duckdb", allow_ffi: true, caps: [.Fs, .Env] }
+        Dep { name: "kmeans", source: .Blood, caps: [.Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["tracer_duckdb_*"] }
+    batches: [
+        Batch { name: "sandbox", include: ["pkg/sandbox/*.blood"], exclude: ["pkg/sandbox/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/sandbox/*_tests.blood"] }
+    ]
+}

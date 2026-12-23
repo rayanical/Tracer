@@ -1,0 +1,15 @@
+/// Tracer GPU-ready visualization geometry, crimson dark/light theming,
+/// drag-and-drop dashboard layout engine, and native SVG/PNG/PDF exporters (`namespace viz`).
+Package {
+    name: "viz"
+    src: "."
+    deps: [
+        Dep { name: "engine", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Db, .Stdio] }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["tracer_duckdb_*"] }
+    batches: [
+        Batch { name: "viz", include: ["pkg/viz/*.blood"], exclude: ["pkg/viz/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/viz/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,267 @@
+namespace tracer
+
+/// Convert Tracer `viz.Rgba` to Blood UI `ui.Color`.
+pub fn ui_col(c: viz.Rgba) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, c.a.to_f32() / 255.0)
+}
+
+pub fn draw_tracer_logo(mut v: ui.View<Msg>, size: f32) {
+    let vermilion = ui.Color.srgb(255u8, 73u8, 53u8, 1.0)
+    let s = size / 36.0
+    v.stack("tracer_logo_mark", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        v.decorative()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(6.0 * s, 24.0 * s, 6.0 * s, 6.0 * s), fill: vermilion })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(12.0 * s, 19.0 * s, 6.0 * s, 6.0 * s), fill: vermilion })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(18.0 * s, 14.0 * s, 6.0 * s, 6.0 * s), fill: vermilion })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(24.0 * s, 9.0 * s, 6.0 * s, 6.0 * s), fill: vermilion })
+    }
+}
+
+pub fn draw_gpu_chart(
+    mut v: ui.View<Msg>,
+    key: str,
+    ch: engine.AggregateResult,
+    width: f32,
+    height: f32,
+    is_dark: bool,
+    hover_idx: Option<u64>,
+    interactive: bool,
+) {
+    let pal = if is_dark { viz.Palette.dark() } else { viz.Palette.light() }
+    let pf = viz.compute_plot_frame(ch, width, height)
+    let bg = ui_col(pal.bg_base)
+    let grid_col = ui_col(pal.border)
+    let muted = ui_col(pal.text_muted)
+    let primary = ui_col(pal.text_primary)
+    let accent = ui_col(pal.accent)
+    let accent_hi = ui_col(pal.accent_bright)
+    let tick_font = ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+    let lbl_font = ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
+    let legend_font = ui.Font.sized(11.0, ui.FACE_REGULAR)
+
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(bg),
+        
+        clip_children: true,
+    })
+
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: wrap_st }) { mut v =>
+        // 1. Direct GPU background gridlines & Y-axis ticks (omitted for Pie/Donut charts!)
+        if ch.chart_type != .Pie {
+            for t in 0..=4u64 {
+                let frac = t.to_f64() / 4.0
+                let val = pf.y_min + (pf.y_max - pf.y_min) * frac
+                let gy = viz.value_to_y(pf, val)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(pf.x, gy, pf.w, 1.0),
+                    fill: grid_col.with_alpha(0.55),
+                })
+                let tlabel = viz.format_compact(val, .Number)
+                let _ = v.paint_text(tlabel, ui.PaintText {
+                    at: ui.Rect.new(6.0, gy - 7.0, pf.x - 12.0, 14.0),
+                    color: muted,
+                    font: tick_font,
+                })
+            }
+        }
+
+        // 2. Render chart geometry based on chart_type
+        match ch.chart_type {
+            .Bar | .Histogram | .Composed => {
+                let bars = viz.compute_bars(ch, pf)
+                for b in bars {
+                    let is_hov = match hover_idx { .Some(hi) => hi == b.point_idx, .None => false }
+                    let base_c = ui_col(viz.series_color(b.series_idx, is_dark))
+                    let fill_c = if is_hov { accent_hi } else { base_c }
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(b.x, b.y, b.w, b.h),
+                        fill: fill_c,
+                        radius: 2.0,
+                    })
+                    // Value label on overall KPI bar or hovered bar
+                    if ch.is_overall || is_hov {
+                        let vs = viz.format_compact(b.value, .Number)
+                        let _ = v.paint_text(vs, ui.PaintText {
+                            at: ui.Rect.new(b.x, if b.y > 18.0 { b.y - 16.0 } else { 4.0 }, 84.0, 14.0),
+                            color: primary,
+                            font: tick_font,
+                        })
+                    }
+                }
+            }
+            .Scatter => {
+                let pts = viz.compute_line_points(ch, pf)
+                for p in pts {
+                    let is_hov = match hover_idx { .Some(hi) => hi == p.point_idx, .None => false }
+                    let r: f32 = if is_hov { 6.0 } else { 4.5 }
+                    let col = if is_hov { accent_hi } else { ui_col(viz.series_color(p.series_idx, is_dark)) }
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(p.cx - r, p.cy - r, r * 2.0, r * 2.0),
+                        fill: col,
+                        radius: r,
+                    })
+                }
+            }
+            .Line | .Area => {
+                // Draw hovered crosshair + point dots via paint_rect, strokes via canvas_static below
+                let pts = viz.compute_line_points(ch, pf)
+                for p in pts {
+                    if p.series_idx != 0 { continue }
+                    let is_hov = match hover_idx { .Some(hi) => hi == p.point_idx, .None => false }
+                    if is_hov {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(p.cx, pf.y, 1.0, pf.h),
+                            fill: accent.with_alpha(0.65),
+                        })
+                    }
+                    let r: f32 = if is_hov { 5.0 } else { 3.5 }
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(p.cx - r, p.cy - r, r * 2.0, r * 2.0),
+                        fill: if is_hov { accent_hi } else { accent },
+                        radius: r,
+                    })
+                }
+            }
+            .Pie => {
+                // Legend chips on the right of the donut ring
+                let slices = viz.compute_pie_slices(ch)
+                let max_l = if slices.len() > 8 { 8u64 } else { slices.len() }
+                for i in 0..max_l {
+                    let sl = slices[i]
+                    let col = ui_col(viz.series_color(i, is_dark))
+                    let ly = pf.y + 12.0 + i.to_f32() * 22.0
+                    let lx = pf.x + pf.w * 0.56
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(lx, ly + 2.0, 10.0, 10.0), fill: col, radius: 3.0 })
+                    let pct = (sl.fraction * 100.0 + 0.5).to_u64()
+                    let lbl = "${ch.points[sl.point_idx].label} (${pct}%)"
+                    let _ = v.paint_text(lbl, ui.PaintText {
+                        at: ui.Rect.new(lx + 16.0, ly, pf.w * 0.40, 16.0),
+                        color: primary,
+                        font: legend_font,
+                    })
+                }
+            }
+            _ => {}
+        }
+
+        // 3. X-axis labels (non-Pie charts)
+        if ch.chart_type != .Pie && ch.points.len() > 0 {
+            let n = ch.points.len()
+            let step: u64 = if pf.w < 500.0 { n / 5 + 1 } else { n / 13 + 1 }
+            let slot_w = pf.w / n.to_f32()
+            for i in 0..n {
+                if i % step != 0 { continue }
+                let center = if ch.chart_type == .Bar || n == 1 {
+                    pf.x + (i.to_f32() + 0.5) * slot_w
+                } else {
+                    pf.x + i.to_f32() * pf.w / (n - 1).to_f32()
+                }
+                let lx = center - 40.0
+                let raw = ch.points[i].label
+                let txt = if raw.len() > 11 { "${raw[0..raw.floor_char_boundary(9)]}.." } else { raw }
+                let _ = v.paint_text(txt, ui.PaintText {
+                    at: ui.Rect.new(lx, pf.y + pf.h + 10.0, 80.0, 16.0),
+                    color: muted,
+                    font: lbl_font,
+                })
+            }
+        }
+
+        // 4. GPU Vector Strokes for Line / Area / Pie Donut (safe within 256-stroke canvas cap)
+        if ch.chart_type == .Line || ch.chart_type == .Area {
+            let pts = viz.compute_line_points(ch, pf)
+            v.canvas_static("${key}_line", ui.Size { w: width, h: height }) { mut c =>
+                let stroke = ui.canvas.StrokeStyle { width: 2.5, ink: accent, caps: ui.CAP_ROUND }
+                let max_seg = if pts.len() > 200 { 200u64 } else { pts.len() }
+                if max_seg >= 2 {
+                    for i in 0..(max_seg - 1) {
+                        if pts[i].series_idx != 0 || pts[i + 1].series_idx != 0 { continue }
+                        c.line(
+                            ui.canvas.Pt.new(pts[i].cx, pts[i].cy),
+                            ui.canvas.Pt.new(pts[i + 1].cx, pts[i + 1].cy),
+                            stroke,
+                        )
+                    }
+                }
+            }
+        } else if ch.chart_type == .Pie {
+            let slices = viz.compute_pie_slices(ch)
+            let cx = pf.x + pf.w * 0.28
+            let cy = pf.y + pf.h * 0.50
+            let rad = if pf.h * 0.38 < pf.w * 0.22 { pf.h * 0.38 } else { pf.w * 0.22 }
+            v.canvas_static("${key}_pie", ui.Size { w: width, h: height }) { mut c =>
+                for i in 0..slices.len() {
+                    let sl = slices[i]
+                    let col = ui_col(viz.series_color(i, is_dark))
+                    let st = ui.canvas.StrokeStyle { width: rad * 0.48, ink: col, caps: 0u32 }
+                    c.arc(ui.canvas.Pt.new(cx, cy), rad * 0.72, sl.start_rad, sl.end_rad, st)
+                }
+            }
+        }
+
+        // 5. Floating interactive tooltip pill when hovering a data point
+        if interactive {
+            if hover_idx is .Some(hi) && hi < ch.points.len() {
+                let pt = ch.points[hi]
+                let val_str = if pt.values.len() > 0 { viz.format_compact(pt.values[0], .Number) } else { "0" }
+                let tip_st = v.style(ui.Style {
+                    bg: .Some(ui_col(pal.bg_elevated)),
+                    border_w: 1.0,
+                    border: .Some(accent),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(10.0, 5.0),
+                    overlay: true,
+                    blocks_input: false,
+                })
+                let tip_txt = v.style(ui.Style { color: .Some(primary), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
+                v.row("hover_tip", ui.Box { w: .Hug, h: .Hug, style: tip_st }) { mut v =>
+                    v.text("tip_lbl", "${pt.label}: ${val_str}  (click to drill down)", tip_txt)
+                }
+            }
+        }
+    }
+
+    // Attach raw hover & click hit-testing immediately after container closes!
+    if interactive {
+        let ch_snap = ch.clone()
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+            match ev.kind {
+                .Move => {
+                    let hit = viz.hit_test_chart(ch_snap, pf, ev.x, ev.y)
+                    .Send(.ChartHover { idx: hit })
+                }
+                .Leave => .Send(.ChartHover { idx: .None })
+                .Down { button: .Left, .. } => {
+                    let hit = viz.hit_test_chart(ch_snap, pf, ev.x, ev.y)
+                    match hit {
+                        .Some(i) => .Send(.ChartClickPoint(i))
+                        .None => .Pass
+                    }
+                }
+                _ => .Pass
+            }
+        })
+    }
+}
+
+priv fn draw_wordmark(mut v: ui.View<Msg>, ink: ui.Color) {
+    let rows = [
+        "01000000000000000000000000000000000",
+        "01000000000000000000000000000000000",
+        "11110010110001110001111001110010110",
+        "01000011001000001010000010001011001",
+        "01000010000001111010000011111010000",
+        "01001010000010001010000010000010000",
+        "00110010000001111001111001111010000",
+    ]
+    v.stack("wordmark", ui.Box { w: .Fixed { pt: 87.5 }, h: .Fixed { pt: 17.5 } }) { mut v =>
+        v.describe(0u8, "Tracer")
+        for y in 0..rows.len() {
+            for x in 0..rows[y].len() {
+                if rows[y].byte(x) == 49u8 {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x.to_f32() * 2.5, y.to_f32() * 2.5, 2.5, 2.5), fill: ink })
+                }
+            }
+        }
+    }
+}

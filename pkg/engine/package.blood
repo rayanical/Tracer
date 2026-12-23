@@ -1,0 +1,23 @@
+/// Tracer local-first multi-dataset DuckDB analytical engine (`namespace engine`).
+/// Supports CSV, TSV, Excel (.xlsx), JSON, and Parquet with schema inference,
+/// semantic classification, KLL outlier/quality profiling, reversible transforms,
+/// joins/unions, deterministic aggregation, virtualized table paging, file watching,
+/// and persistent SQLite workspace storage.
+Package {
+    name: "engine"
+    src: "."
+    deps: [
+        Dep { name: "duckdb", allow_ffi: true, caps: [.Fs, .Env] }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "sketch", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    ffi: Ffi { symbols: ["tracer_duckdb_*"] }
+    batches: [
+        Batch { name: "engine", include: ["pkg/engine/*.blood"], exclude: ["pkg/engine/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/engine/*_tests.blood"] }
+    ]
+}

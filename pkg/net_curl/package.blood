@@ -1,0 +1,28 @@
+/// Audited OS HTTPS/TLS client over libcurl (`namespace net_curl`).
+/// Uses Apple SecureTransport / system libcurl TLS 1.2+ with full certificate verification;
+/// intentionally avoids Blood's unaudited `pkg/tls`.
+Package {
+    name: "net_curl"
+    src: "."
+    caps: [.Net]
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "tracer_curl_*",
+        ]
+        common: Link {
+            c_sources: ["curl_shim.c"]
+            libs: ["curl"]
+        }
+        macos: Link {
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        linux: Link {
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+    batches: [
+        Batch { name: "net_curl", include: ["pkg/net_curl/*.blood"], exclude: ["pkg/net_curl/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/net_curl/*_tests.blood"] }
+    ]
+}
