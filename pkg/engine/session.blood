@@ -1096,17 +1096,26 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
         .Err(_) => .None
     }
 
-    // 3. Build 3-4 compact QuickStats
+    // 3. Build 4 executive QuickStats tailored to the lead chart shape
     let stats: Vec<QuickStat> = []
-    stats.push(QuickStat {
-        label: "Rows",
-        value: meta.row_count.to_f64(),
-        formatted: format_stat_number(meta.row_count.to_f64(), .Number),
-        format: .Number,
-        sublabel: "${meta.columns.len()} columns",
-    })
+    let total_cells = meta.row_count * meta.columns.len()
+    let comp_pct = if total_cells == 0 {
+        100.0
+    } else {
+        (total_cells - meta.health.missing_cells).to_f64() * 100.0 / total_cells.to_f64()
+    }
+    let comp_formatted = if meta.health.missing_cells == 0 {
+        "100%"
+    } else {
+        "${format_one_decimal(comp_pct)}%"
+    }
+    let comp_sublabel = "${meta.health.missing_cells} missing"
 
-    if metrics.len() > 0 {
+    let is_temporal_ov = query.chart_type == .Line && metrics.len() > 0 && agg_opt is .Some(res) && res.points.len() >= 2 && !res.is_overall
+    let is_cat_ov = query.chart_type == .Bar && metrics.len() > 0 && agg_opt is .Some(res) && res.points.len() > 0 && !res.is_overall
+
+    if is_temporal_ov {
+        let .Some(res) = agg_opt else { fail EngineError { message: "unreachable" } }
         let m = metrics[0]
         let mval = if m.preferred_agg == .Sum {
             m.numeric_mean * m.non_null_count.to_f64()
@@ -1123,11 +1132,28 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
             value: mval,
             formatted: format_stat_number(mval, m.format),
             format: m.format,
-            sublabel: "${format_stat_number(m.numeric_min, m.format)}–${format_stat_number(m.numeric_max, m.format)}",
+            sublabel: "${meta.row_count} rows",
         })
-    }
 
-    if agg_opt is .Some(res) && res.points.len() > 0 && !res.is_overall {
+        let first = res.points[0]
+        let last = res.points[res.points.len() - 1]
+        let v0 = if first.values.len() > 0 { first.values[0] } else { 0.0 }
+        let v1 = if last.values.len() > 0 { last.values[0] } else { 0.0 }
+        let growth_pct = if v0 != 0.0 {
+            (v1 - v0) * 100.0 / (if v0 < 0.0 { -v0 } else { v0 })
+        } else {
+            0.0
+        }
+        let g_sign = if growth_pct >= 0.0 { "+" } else { "" }
+        stats.push(QuickStat {
+            label: "Growth",
+            value: growth_pct,
+            formatted: "${g_sign}${format_one_decimal(growth_pct)}%",
+            format: .Percentage,
+            sublabel: "${first.label}–${last.label}",
+            is_accent: true,
+        })
+
         let best_idx: u64 = 0
         let best_val = if res.points[0].values.len() > 0 { res.points[0].values[0] } else { 0.0 }
         for i in 1..res.points.len() {
@@ -1137,42 +1163,137 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
                 best_idx = i
             }
         }
-        let pfmt = if metrics.len() > 0 && !res.count_rows { metrics[0].format } else { ColumnFormat.Number }
+        let pfmt = if !res.count_rows { m.format } else { ColumnFormat.Number }
         stats.push(QuickStat {
             label: "Peak ${res.x_axis_label}",
             value: best_val,
-            formatted: format_stat_number(best_val, pfmt),
-            format: pfmt,
-            sublabel: res.points[best_idx].label.clone(),
+            formatted: res.points[best_idx].label.clone(),
+            format: .General,
+            sublabel: format_stat_number(best_val, pfmt),
         })
-    }
 
-    let total_cells = meta.row_count * meta.columns.len()
-    let missing_pct = if total_cells == 0 {
-        0.0
-    } else {
-        meta.health.missing_cells.to_f64() * 100.0 / total_cells.to_f64()
-    }
-    if meta.health.missing_cells > 0 {
-        stats.push(QuickStat {
-            label: "Missing",
-            value: missing_pct,
-            formatted: "${format_one_decimal(missing_pct)}%",
-            format: .Percentage,
-            sublabel: "${meta.health.missing_cells} cells",
-        })
-    } else {
-        let sub = if meta.health.outlier_cells > 0 {
-            "${meta.health.outlier_cells} outliers"
-        } else {
-            "No missing values"
-        }
         stats.push(QuickStat {
             label: "Completeness",
-            value: 100.0,
-            formatted: "100%",
+            value: comp_pct,
+            formatted: comp_formatted,
             format: .Percentage,
-            sublabel: sub,
+            sublabel: comp_sublabel,
+        })
+    } else if is_cat_ov {
+        let .Some(res) = agg_opt else { fail EngineError { message: "unreachable" } }
+        let m = metrics[0]
+        let mval = if m.preferred_agg == .Sum {
+            m.numeric_mean * m.non_null_count.to_f64()
+        } else {
+            m.numeric_mean
+        }
+        let mlbl = if m.preferred_agg == .Sum {
+            "Total ${m.display_name}"
+        } else {
+            "Avg ${m.display_name}"
+        }
+        stats.push(QuickStat {
+            label: mlbl,
+            value: mval,
+            formatted: format_stat_number(mval, m.format),
+            format: m.format,
+            sublabel: "${meta.row_count} rows",
+        })
+
+        let best_idx: u64 = 0
+        let best_val = if res.points[0].values.len() > 0 { res.points[0].values[0] } else { 0.0 }
+        let sum_pts = 0.0
+        for i in 0..res.points.len() {
+            let v = if res.points[i].values.len() > 0 { res.points[i].values[0] } else { 0.0 }
+            if v > 0.0 { sum_pts += v }
+            if v > best_val {
+                best_val = v
+                best_idx = i
+            }
+        }
+        let share_pct = if sum_pts > 0.0 { best_val * 100.0 / sum_pts } else { 0.0 }
+        let best_lbl = res.points[best_idx].label.clone()
+        stats.push(QuickStat {
+            label: "Top Share",
+            value: share_pct,
+            formatted: "${format_one_decimal(share_pct)}%",
+            format: .Percentage,
+            sublabel: best_lbl.clone(),
+            is_accent: true,
+        })
+
+        let pfmt = if !res.count_rows { m.format } else { ColumnFormat.Number }
+        stats.push(QuickStat {
+            label: "Peak ${res.x_axis_label}",
+            value: best_val,
+            formatted: best_lbl,
+            format: .General,
+            sublabel: format_stat_number(best_val, pfmt),
+        })
+
+        stats.push(QuickStat {
+            label: "Completeness",
+            value: comp_pct,
+            formatted: comp_formatted,
+            format: .Percentage,
+            sublabel: comp_sublabel,
+        })
+    } else {
+        stats.push(QuickStat {
+            label: "Rows",
+            value: meta.row_count.to_f64(),
+            formatted: format_stat_number(meta.row_count.to_f64(), .Number),
+            format: .Number,
+            sublabel: "${meta.columns.len()} columns",
+        })
+
+        if metrics.len() > 0 {
+            let m = metrics[0]
+            let mval = if m.preferred_agg == .Sum {
+                m.numeric_mean * m.non_null_count.to_f64()
+            } else {
+                m.numeric_mean
+            }
+            let mlbl = if m.preferred_agg == .Sum {
+                "Total ${m.display_name}"
+            } else {
+                "Avg ${m.display_name}"
+            }
+            stats.push(QuickStat {
+                label: mlbl,
+                value: mval,
+                formatted: format_stat_number(mval, m.format),
+                format: m.format,
+                sublabel: "${format_stat_number(m.numeric_min, m.format)}–${format_stat_number(m.numeric_max, m.format)}",
+            })
+        }
+
+        if agg_opt is .Some(res) && res.points.len() > 0 && !res.is_overall {
+            let best_idx: u64 = 0
+            let best_val = if res.points[0].values.len() > 0 { res.points[0].values[0] } else { 0.0 }
+            for i in 1..res.points.len() {
+                let v = if res.points[i].values.len() > 0 { res.points[i].values[0] } else { 0.0 }
+                if v > best_val {
+                    best_val = v
+                    best_idx = i
+                }
+            }
+            let pfmt = if metrics.len() > 0 && !res.count_rows { metrics[0].format } else { ColumnFormat.Number }
+            stats.push(QuickStat {
+                label: "Peak ${res.x_axis_label}",
+                value: best_val,
+                formatted: res.points[best_idx].label.clone(),
+                format: .General,
+                sublabel: format_stat_number(best_val, pfmt),
+            })
+        }
+
+        stats.push(QuickStat {
+            label: "Completeness",
+            value: comp_pct,
+            formatted: comp_formatted,
+            format: .Percentage,
+            sublabel: comp_sublabel,
         })
     }
 

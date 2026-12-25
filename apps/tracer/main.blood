@@ -117,7 +117,20 @@ priv fn run_screenshot_cli(out_dir: str) -> u8 needs {
     }
     defer sh.close()
 
-    let s = AppState { dark_mode: true, sidebar_open: true }
+    let t_sh0 = std.sys.Clock.now()
+    let _ = install_obsidian_chrome_shaders(mut sh)
+    let sh_ok = wait_for_shader_reload(sh, 200u64)
+    let t_sh1 = std.sys.Clock.now()
+    if !sh_ok {
+        std.sys.Stdio.eprintln("Custom Metal shader reload failed: ${shader_reload_message(sh)}")
+        return 3u8
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+        "{\"event\":\"shaders_loaded\",\"ok\":${sh_ok},\"shader_reload_ms\":${ns_to_ms(t_sh1 - t_sh0)}}\n"
+    ))
+
+    let s = AppState { dark_mode: true, sidebar_open: true, shader_installed: true, light_rig: LightRig.new() }
+    s.light_rig.reduce_motion = true
     let ok = true
 
     // 1. Empty dark Obsidian Optics drop canvas
@@ -168,7 +181,7 @@ priv fn run_screenshot_cli(out_dir: str) -> u8 needs {
     let bar_ax: f32 = 160.0
     let bar_ay: f32 = 160.0
     if s.active_chart() is .Some(bch) {
-        let bpf = viz.compute_plot_frame(bch, 1006.0, 456.0)
+        let bpf = viz.compute_plot_frame(bch, 1000.0, 448.0)
         let bars = viz.compute_bars(bch, bpf)
         if !bars.is_empty() {
             bar_ax = bars[0].x + bars[0].w * 0.5
@@ -418,14 +431,47 @@ priv fn run_profile_cli() -> u8 needs {
         return 2u8
     }
     defer sh.close()
+
+    let t_sh0 = std.sys.Clock.now()
+    let _ = install_obsidian_chrome_shaders(mut sh)
+    let sh_ok = wait_for_shader_reload(sh, 200u64)
+    let t_sh1 = std.sys.Clock.now()
+    if !sh_ok {
+        std.sys.Stdio.eprintln("Custom Metal shader reload failed: ${shader_reload_message(sh)}")
+        return 3u8
+    }
+
     let cold_scene = ui.Scene.open<Msg>(1024u64, w_pt, h_pt)
     cold_scene.prefer(.Instant)
-    let empty_state = AppState { dark_mode: true, sidebar_open: true }
+    let empty_state = AppState { dark_mode: true, sidebar_open: true, shader_installed: true }
     let ck = cold_scene.step_host_text_with(empty_state, mut sh, sh.host_text(), draw_app)
     let _ = sh.flush_offscreen(cold_scene.slab.v.decl.bytes.view_of(), ck, false)
     let tc1 = std.sys.Clock.now()
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
-        "{\"phase\":\"cold_metal_first_frame\",\"total_ms\":${ns_to_ms(tc1 - tc0)},\"peak_rss_mib\":${duckdb.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)}}\n"
+        "{\"phase\":\"cold_metal_first_frame\",\"shader_reload_ms\":${ns_to_ms(t_sh1 - t_sh0)},\"total_ms\":${ns_to_ms(tc1 - tc0)},\"peak_rss_mib\":${duckdb.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)}}\n"
+    ))
+
+    // Measure chart morph frame time (sampling + layout + real custom Metal flush)
+    let ws_m = engine.Workspace.open("", "", 4) catch { _ => return 1u8 }
+    defer ws_m.close()
+    let ms = AppState { dark_mode: true, sidebar_open: true, shader_installed: true }
+    enqueue_import(mut ms, resolve_gapminder_path())
+    flush_db_sync(mut ws_m, mut ms)
+    let mcmds = ui.Cmds.new<Msg>()
+    handle_msg(mut ms, .SetChartType(.Area), mut mcmds)
+    flush_db_sync(mut ws_m, mut ms)
+    let morph_scene = ui.Scene.open<Msg>(1024u64, w_pt, h_pt)
+    morph_scene.prefer(.Instant)
+    let tm0 = std.sys.Clock.now()
+    for _ in 0..10u64 {
+        let _ = ms.chart_morph.step(0.016)
+        ms.bump_rev()
+        let mk = morph_scene.step_host_text_with(ms, mut sh, sh.host_text(), draw_app)
+        let _ = sh.flush_offscreen(morph_scene.slab.v.decl.bytes.view_of(), mk, false)
+    }
+    let tm1 = std.sys.Clock.now()
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+        "{\"phase\":\"chart_morph_10f\",\"avg_frame_ms\":${ns_to_ms(tm1 - tm0) / 10.0}}\n"
     ))
 
     let ok = true
@@ -453,10 +499,14 @@ priv fn run_desktop_loop(
     ui.desktop.CredentialHost,
 } {
     let prefs = load_prefs()
+    let start_ns = std.sys.Clock.now()
+    let rig = LightRig.new_at(start_ns)
+    rig.reduce_motion = macos_drop.prefers_reduce_motion()
     let state = AppState {
         prefs,
         dark_mode: prefs.dark_mode,
-        now_ns: std.sys.Clock.now(),
+        light_rig: rig,
+        now_ns: start_ns,
     }
 
     // Hydrate saved API key from macOS Keychain (never logs or overwrites existing key!)
@@ -505,9 +555,14 @@ priv fn run_desktop_loop(
         }
         // Drain any completed background worker events immediately
         let _ = drain_worker_events(mut state, evt_rx)
+        // Advance smooth chart morphs & cursor spring when actively animating
+        if state.is_fast_animating() {
+            let _ = state.step_animations(state.now_ns)
+        }
 
         r.sh.clear()
         let th: ui.tokens.Theme = if state.dark_mode { .Dark } else { .Light }
+        let mp: ui.MotionPref = if state.light_rig.reduce_motion { .Reduced } else { .Full }
         r.sh.window_with(
             ui.app.MAIN,
             "Tracer",
@@ -517,13 +572,20 @@ priv fn run_desktop_loop(
                     min: .Some(ui.app.Size.new(900.0, 600.0)),
                 },
                 theme: th,
+                motion: mp,
             },
         )
+        r.sh.on_change(|info| Msg.WindowChanged(info))
         if drop_fd >= 0i32 {
             r.sh.fd(drop_fd, .PollDrop)
         }
         if state.has_pending_work() {
             r.sh.every("worker_poll", std.time.millis(8), .PollWorkers)
+        }
+        if state.is_fast_animating() {
+            r.sh.frame()
+        } else if state.light_rig.needs_ambient_tick(state.now_ns) {
+            r.sh.every("ambient_light", std.time.millis(66), .AnimTick)
         }
         if !state.toast_msg.is_empty() && state.toast_until_ns > 0u64 {
             r.sh.at("toast_clear", state.toast_until_ns, .DismissToast)
@@ -536,6 +598,15 @@ priv fn run_desktop_loop(
                 return 2u8
             }
             opened = true
+        }
+        if !state.shader_installed {
+            if r.find_slot(ui.app.MAIN) is .Some(main_slot) {
+                if move r.take_slot(main_slot) is .Some(lw) {
+                    let _ = install_obsidian_chrome_shaders(mut lw.sh)
+                    state.shader_installed = true
+                    r.restore_slot(main_slot, move lw)
+                }
+            }
         }
         let pump = r.begin_pre_shell()
         loop {
@@ -564,6 +635,9 @@ priv fn run_desktop_loop(
                     let sink = r.begin_on_any(slot)
                     state.now_ns = std.sys.Clock.now()
                     match move msg {
+                        .AnimTick => {
+                            let _ = state.step_animations(state.now_ns)
+                        }
                         .PollWorkers => {
                             let _ = drain_worker_events(mut state, evt_rx)
                         }
@@ -587,8 +661,9 @@ priv fn run_desktop_loop(
                     }
                     pump = r.end_on_any(slot, move sink)
                 }
-                .ShellChange { .. } => {
-                    pump = .Done
+                .ShellChange { slot, info } => {
+                    state.now_ns = std.sys.Clock.now()
+                    pump = r.finish_shell_change(slot, info)
                 }
             }
         }
@@ -616,7 +691,7 @@ pub fn main() -> u8 {
         if args.len() > 0u64 {
             if args[0] == "--version" {
                 let ver = duckdb.library_version()
-                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Tracer 2.0.0 (Obsidian Optics · Blood Native + DuckDB ${ver})\n"))
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Tracer 3.0.0 (Obsidian & Red Chrome · Blood Native + DuckDB ${ver})\n"))
                 return 0u8
             }
             if args[0] == "--bench" || args[0] == "--bench-startup" {

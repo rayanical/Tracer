@@ -11,6 +11,7 @@ test "install_drop_hook creates non-blocking pipe, empty poll returns None, drag
         assert fd2 == fd
         shutdown_drop_hook()
         assert !is_dragging_over()
+        assert !prefers_reduce_motion()
         assert poll_dropped_path() is .None
     }
 }

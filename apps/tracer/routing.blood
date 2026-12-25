@@ -250,14 +250,24 @@ pub fn friendly_chart_title(meta: engine.DatasetMeta, q: engine.AggregateQuery) 
         return "${agg_s} of ${y_name}"
     }
     let x_name = col_display_label(meta, q.x_axis_key)
+    let prep = if col_is_temporal(meta, q.x_axis_key) { "over" } else { "by" }
     if !q.compare_by.is_empty() {
         let cmp_name = col_display_label(meta, q.compare_by)
-        return "${agg_s} ${y_name} by ${x_name} · ${cmp_name}"
+        return "${agg_s} ${y_name} ${prep} ${x_name} · ${cmp_name}"
     }
     if q.aggregation == .Count && q.y_axis_keys.is_empty() {
-        return "Row count by ${x_name}"
+        return "Row count ${prep} ${x_name}"
     }
-    "${agg_s} ${y_name} by ${x_name}"
+    "${agg_s} ${y_name} ${prep} ${x_name}"
+}
+
+pub fn col_is_temporal(meta: engine.DatasetMeta, key: str) -> bool {
+    for c in meta.columns {
+        if c.key == key {
+            return c.role == .Temporal
+        }
+    }
+    false
 }
 
 pub fn is_same_chart_type_selectable(ct: engine.ChartType) -> bool {

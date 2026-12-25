@@ -327,3 +327,90 @@ test "All Obsidian Optics views render cleanly headless in dark & light themes w
         }
     }
 }
+
+test "Custom Metal Obsidian & Chrome shaders compile cleanly on headless Metal" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(320.0, 200.0, "ShaderTest", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        assert sh.is_open()
+        defer sh.close()
+        let queued = install_obsidian_chrome_shaders(mut sh)
+        assert queued
+        let ok = wait_for_shader_reload(sh, 200u64)
+        assert ok
+    }
+}
+
+test "Spring1D, LightRig sleep/blur/reduce_motion, and ChartMorph label interpolation" {
+    // 1. Spring1D settles cleanly onto target
+    let sp = Spring1D.new(0.0, 280.0, 32.0)
+    sp.target = 1.0
+    let steps: u64 = 0u64
+    while sp.step(0.016) && steps < 200u64 {
+        steps += 1u64
+    }
+    assert steps > 0u64 && steps < 180u64
+    assert (sp.value - 1.0).abs() < 0.002
+
+    // 2. LightRig cursor damping, blur sleep, 25s idle sleep, and reduce_motion snap
+    let t0: u64 = 1_000_000_000u64
+    let rig = LightRig.new_at(t0)
+    assert rig.needs_ambient_tick(t0 + 1_000_000_000u64)
+    assert !rig.needs_ambient_tick(t0 + AMBIENT_IDLE_SLEEP_NS + 1_000u64)
+
+    rig.on_focus(false, t0 + 2_000_000_000u64)
+    assert !rig.needs_ambient_tick(t0 + 2_000_000_000u64)
+    rig.on_focus(true, t0 + 3_000_000_000u64)
+    assert rig.needs_ambient_tick(t0 + 3_000_000_000u64)
+
+    rig.on_pointer(0.20, 0.80, t0 + 4_000_000_000u64)
+    assert rig.needs_fast_frames()
+    let moved = rig.step(t0 + 4_016_000_000u64)
+    assert moved
+    assert rig.cursor_x.value < LIGHT_DEFAULT_X && rig.cursor_x.value > 0.20
+
+    rig.reduce_motion = true
+    rig.on_pointer(0.15, 0.85, t0 + 5_000_000_000u64)
+    assert !rig.needs_fast_frames()
+    assert !rig.needs_ambient_tick(t0 + 5_000_000_000u64)
+    assert (rig.cursor_x.value - 0.15).abs() < 0.001
+
+    // 3. ChartMorph matches labels smoothly and converges exactly to target at t = 1.0
+    let prev = engine.AggregateResult {
+        dataset_id: "ds",
+        chart_type: .Bar,
+        points: [
+            engine.ChartPoint { label: "Alpha", values: [10.0] },
+            engine.ChartPoint { label: "Beta", values: [20.0] },
+        ],
+    }
+    let next = engine.AggregateResult {
+        dataset_id: "ds",
+        chart_type: .Bar,
+        points: [
+            engine.ChartPoint { label: "Beta", values: [40.0] },
+            engine.ChartPoint { label: "Alpha", values: [30.0] },
+            engine.ChartPoint { label: "Gamma", values: [12.0] },
+        ],
+    }
+    let morph = ChartMorph.new()
+    morph.begin(.Some(prev), next.clone(), false)
+    assert morph.active
+    let _ = morph.step(0.016)
+    let mid = morph.sample(next.clone())
+    assert mid.points[0].label == "Beta"
+    assert mid.points[0].values[0] > 20.0 && mid.points[0].values[0] < 40.0
+    assert mid.points[1].label == "Alpha"
+    assert mid.points[1].values[0] > 10.0 && mid.points[1].values[0] < 30.0
+    assert mid.points[2].label == "Gamma"
+    assert mid.points[2].values[0] > 0.0 && mid.points[2].values[0] < 12.0
+
+    let guard: u64 = 0u64
+    while morph.step(0.016) && guard < 200u64 {
+        guard += 1u64
+    }
+    assert !morph.active
+    let settled = morph.sample(next)
+    assert (settled.points[0].values[0] - 40.0).abs() < 0.0001
+    assert (settled.points[1].values[0] - 30.0).abs() < 0.0001
+    assert (settled.points[2].values[0] - 12.0).abs() < 0.0001
+}

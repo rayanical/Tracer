@@ -5,6 +5,7 @@ pub extern service DropNative {
     priv fn install() -> i32 = "tracer_drop_install"
     priv fn poll(mut out: [u8], mut out_len: u64) -> i32 = "tracer_drop_poll"
     priv fn dragging_over() -> i32 = "tracer_drop_is_dragging_over"
+    priv fn reduce_motion() -> i32 = "tracer_drop_reduce_motion"
     priv fn shutdown() = "tracer_drop_shutdown"
 }
 
@@ -41,6 +42,12 @@ pub fn poll_dropped_path() -> Option<str> needs { DropNative } {
 /// Returns true while a file drag is hovering over the Tracer window.
 pub fn is_dragging_over() -> bool needs { DropNative } {
     DropNative.dragging_over() != 0
+}
+
+/// Returns true when macOS Accessibility "Reduce Motion" is enabled.
+/// Safely returns false when running headless (e.g. CLI tests with no NSApp).
+pub fn prefers_reduce_motion() -> bool needs { DropNative } {
+    DropNative.reduce_motion() != 0
 }
 
 /// Release notification observers, close the wake pipe, and clear pending drops.

@@ -126,9 +126,19 @@ test "build_instant_overview selects lead chart, computes QuickStats, headline i
         assert ov.query.chart_type == .Line
         assert ov.query.x_axis_key == "year"
         assert ov.query.y_axis_keys.len() == 1
-        assert ov.stats.len() >= 3
-        assert ov.stats[0].label == "Rows"
-        assert ov.stats[0].value == 1704.0
+        assert ov.stats.len() == 4
+        assert ov.stats[0].label == "Total Pop"
+        assert ov.stats[0].formatted == "50.4B"
+        assert !ov.stats[0].is_accent
+        assert ov.stats[1].label == "Growth"
+        assert ov.stats[1].is_accent
+        assert ov.stats[1].formatted.starts_with("+")
+        assert ov.stats[2].label == "Peak Year"
+        assert ov.stats[2].formatted == "2007"
+        assert ov.stats[2].sublabel == "6.3B"
+        assert ov.stats[3].label == "Completeness"
+        assert ov.stats[3].formatted == "100%"
+        assert ov.stats[3].sublabel == "0 missing"
         assert !ov.headline_insight.is_empty()
         assert ov.follow_ups.len() == 3
 
@@ -142,6 +152,15 @@ test "build_instant_overview selects lead chart, computes QuickStats, headline i
         assert ov2.query.chart_type == .Bar
         assert ov2.query.x_axis_key == "region"
         assert ov2.query.limit == 12
+        assert ov2.stats.len() == 4
+        assert ov2.stats[0].label == "Total Revenue"
+        assert ov2.stats[1].label == "Top Share"
+        assert ov2.stats[1].is_accent
+        assert ov2.stats[1].sublabel == "South"
+        assert ov2.stats[2].label == "Peak Region"
+        assert ov2.stats[2].formatted == "South"
+        assert ov2.stats[3].label == "Completeness"
+        assert ov2.stats[3].formatted == "100%"
         assert ov2.headline_insight.contains("South")
     }
 }

@@ -542,6 +542,31 @@ static void attach_if_ready(void) {}
 static void install_notification_observer(void) {}
 static void remove_notification_observer(void) {}
 
+int32_t tracer_drop_reduce_motion(void) {
+    return 0;
+}
+
+#endif
+
+#ifdef __APPLE__
+int32_t tracer_drop_reduce_motion(void) {
+    if (!NSApp) return 0;
+    Class ws_cls = objc_getClass("NSWorkspace");
+    if (!ws_cls) return 0;
+    typedef BOOL (*MsgBoolSel)(id, SEL, SEL);
+    SEL responds_sel = sel_registerName("respondsToSelector:");
+    SEL shared_sel = sel_registerName("sharedWorkspace");
+    if (!((MsgBoolSel)objc_msgSend)((id)ws_cls, responds_sel, shared_sel)) {
+        return 0;
+    }
+    id ws = ((MsgId0)objc_msgSend)((id)ws_cls, shared_sel);
+    if (!ws) return 0;
+    SEL rm_sel = sel_registerName("accessibilityDisplayShouldReduceMotion");
+    if (!((MsgBoolSel)objc_msgSend)(ws, responds_sel, rm_sel)) {
+        return 0;
+    }
+    return ((MsgBool0)objc_msgSend)(ws, rm_sel) ? 1 : 0;
+}
 #endif
 
 int32_t tracer_drop_install(void) {

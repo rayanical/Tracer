@@ -235,6 +235,7 @@ pub struct QuickStat {
     pub formatted: str
     pub format: ColumnFormat = .Number
     pub sublabel: str = ""
+    pub is_accent: bool = false
 }
 
 @derive(std.Json)

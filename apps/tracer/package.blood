@@ -25,7 +25,7 @@ Package {
         ]
     }
     batches: [
-        Batch { name: "core", include: ["apps/tracer/worker.blood", "apps/tracer/state.blood", "apps/tracer/routing.blood"] }
+        Batch { name: "core", include: ["apps/tracer/worker.blood", "apps/tracer/state.blood", "apps/tracer/routing.blood", "apps/tracer/shaders.blood", "apps/tracer/motion.blood"] }
         Batch { name: "chart_gpu", include: ["apps/tracer/chart_gpu.blood"] }
         Batch { name: "views", include: ["apps/tracer/views.blood"] }
         Batch { name: "tracer", marks: [.Leaf], include: ["apps/tracer/main.blood"] }

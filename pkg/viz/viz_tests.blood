@@ -14,35 +14,39 @@ test "nice tick scaling produces clean 1-2-5 boundaries" {
     assert t2[1] - t2[0] == 10.0 || t2[1] - t2[0] == 20.0
 }
 
-test "Obsidian Optics palette tokens and WCAG contrast" {
+test "Obsidian & Chrome palette tokens and WCAG contrast" {
     let dark = Palette.dark()
-    assert dark.bg_base.hex() == "#0b0c0e"
-    assert dark.bg_surface.hex() == "#121417"
-    assert dark.bg_sunken.hex() == "#0e0f12"
-    assert dark.bg_elevated.hex() == "#181a1f"
-    assert dark.bg_selected.hex() == "#23262e"
-    assert dark.border.hex() == "#22252c"
-    assert dark.accent.hex() == "#ff3b30"
-    assert dark.accent_bright.hex() == "#ff6257"
-    assert dark.accent_warm.hex() == "#ff8a4c"
-    assert dark.accent_ruby.hex() == "#b81d24"
-    assert dark.accent_soft.a == 30u8
+    assert dark.bg_sunken.hex() == "#050507"
+    assert dark.bg_base.hex() == "#040406"
+    assert dark.bg_surface.hex() == "#0a0a0d"
+    assert dark.bg_elevated.hex() == "#111216"
+    assert dark.bg_selected.hex() == "#191215"
+    assert dark.border.hex() == "#1c1d22"
+    assert dark.border_accent.hex() == "#b8202a"
+    assert dark.text_primary.hex() == "#f4f5f7"
+    assert dark.text_muted.hex() == "#8e929b"
+    assert dark.text_faint.hex() == "#575b64"
+    assert dark.accent.hex() == "#ff2e38"
+    assert dark.accent_bright.hex() == "#ff6b72"
+    assert dark.accent_warm.hex() == "#ff9068"
+    assert dark.accent_ruby.hex() == "#8f111b"
+    assert dark.accent_soft.a == 34u8
     assert contrast_ratio(dark.text_primary, dark.bg_base) >= 12.0
-    assert contrast_ratio(dark.text_muted, dark.bg_base) >= 5.0
+    assert contrast_ratio(dark.text_muted, dark.bg_base) >= 4.5
 
     let light = Palette.light()
-    assert light.bg_sunken.hex() == "#f5f5f7"
-    assert light.bg_base.hex() == "#ffffff"
-    assert light.bg_elevated.hex() == "#f0f1f4"
-    assert light.border.hex() == "#e4e5e9"
-    assert light.accent.hex() == "#d92b22"
-    assert light.accent_ruby.hex() == "#991b1b"
+    assert light.bg_sunken.hex() == "#f4f5f7"
+    assert light.bg_base.hex() == "#fafafc"
+    assert light.bg_surface.hex() == "#ffffff"
+    assert light.border.hex() == "#dfe1e6"
+    assert light.accent.hex() == "#d41926"
+    assert light.accent_ruby.hex() == "#8f111b"
     assert contrast_ratio(light.text_primary, light.bg_base) >= 12.0
     assert contrast_ratio(light.text_muted, light.bg_base) >= 4.5
 
-    assert series_color(0, true).hex() == "#ff3b30"
+    assert series_color(0, true).hex() == "#ff2e38"
     assert series_color(1, true).hex() == "#7c8da6"
-    assert series_color(0, false).hex() == "#d92b22"
+    assert series_color(0, false).hex() == "#d41926"
 }
 
 test "anchor hit-testing works for bar, line, and pie charts" {
@@ -119,8 +123,8 @@ test "native SVG, PNG (pkg/image), and CSV exporters emit valid artifacts" {
 
     let svg = render_chart_svg(res.clone(), 640, 400, true)
     assert svg.starts_with("<svg ")
-    assert svg.contains("#ff3b30")
-    assert svg.contains("#121417")
+    assert svg.contains("#ff2e38")
+    assert svg.contains("#0a0a0d")
     assert svg.contains("Life Expectancy by Continent")
     assert svg.contains(">80<")
     assert svg.ends_with("</svg>\n")

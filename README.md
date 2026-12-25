@@ -6,7 +6,7 @@
 
 **Apple Preview for datasets — a fast, native, local-first data explorer built in Blood, Blood UI, and embedded DuckDB.**
 
-Zero Electron. Zero WebView. Zero local web servers. Compiles to a **3.2 MB native binary** (`21 MB` standalone macOS `.dmg` including DuckDB v1.5.6) with **6.5 ms engine startup** and **69 ms cold Metal first frame**.
+Zero Electron. Zero WebView. Zero local web servers. Compiles to a **3.4 MB native binary** (`21 MB` standalone macOS `.dmg` including DuckDB v1.5.6) with **5.20 ms engine startup**, **72.7 ms cold Metal + custom MSL shader first frame**, and **~127 FPS (`7.86 ms`) animated chart morphs**.
 
 [Highlights](#highlights) · [Screenshots](#screenshots) · [Performance](#performance) · [Architecture](#architecture) · [Build & Run](#build-and-run)
 
@@ -22,7 +22,7 @@ Drop any **CSV, TSV, Excel (`.xlsx`), JSON/NDJSON, or Parquet** file onto Tracer
 - **Direct Manipulation & Progressive Disclosure:** Click inline chart controls (`Line`, `Sum of Pop`, `by Year`, `Compare`, `⋯`) for frosted popovers, hover any bar or vertex for anchored tooltips, or click a data point to filter, exclude, compare, or slide open a frosted drawer of the exact matching source rows.
 - **Virtualized 1M+ Row Table (`⌘2`):** Blood UI's Fenwick-tree `ui.VList` streams windowed DuckDB slices with click-to-sort headers, type hints, and right-aligned formatted numbers.
 - **Multi-Dataset Vertical Sidebar (`⌘\`):** Open or drop multiple datasets simultaneously, switch tabs cleanly, and close tabs to release DuckDB memory.
-- **Obsidian Optics GPU Rendering:** Native Metal rendering with dark and light themes, SF Symbols, continuous squircles, frosted backdrop blur (`QUAD_FROST`), and subtle chromatic-red Liquid Glass rims (`GlassRim`) on focal moments.
+- **Obsidian, Black Chrome & Red Chrome Metal Shaders:** Custom localized MSL fragment shaders loaded natively via `Window.reload_shaders` (`ObsidianChartPanel`, `RedChromeEdgeCard`, `BlackChromeSurface`, `RubyChromeButton`, `SculptedRedChromeBar`), cursor-reactive directional specular highlights, spring-driven chart/axis morphing, macOS Reduce Motion support, and adaptive rendering that sleeps at 0% GPU when idle or unfocused.
 
 ## Screenshots
 
@@ -47,16 +47,17 @@ Measured on Apple Silicon macOS (8 cores, 16 GB RAM) with `--opt 3` release buil
 
 | Metric / Workload | Measured (`--opt 3`) | Details |
 | --- | ---: | --- |
-| **Native Binary / DMG Size** | **3.2 MB** (`21 MB` DMG) | Self-contained `Tracer.app` (58 MB incl. arm64 DuckDB v1.5.6) |
-| **Cold Engine Startup** | **6.46 ms** · `24.4 MiB` RSS | Headless DuckDB v1.5.6 init |
-| **Cold Metal First Frame** | **69.02 ms** · `66.1 MiB` RSS | CoreText + Metal offscreen present |
-| **Drop-to-First-Insight (Gapminder 1.7k)** | **36.75 ms** | `14.1 ms` import · `0.5 ms` overview · `20.6 ms` first Metal frame |
-| **Drop-to-First-Insight (10k × 7)** | **51.32 ms** | `38.7 ms` import · `1.7 ms` overview · `7.8 ms` Metal frame |
-| **Drop-to-First-Insight (100k × 7)** | **272.45 ms** | `239.7 ms` import · `2.6 ms` overview · `10.7 ms` Metal frame |
-| **Chart Switch / Filter Toggle (100k)** | **7.34 ms** / **11.09 ms** | Cached query + UI layout + Metal present |
-| **Chart Switch / Filter Toggle (1M)** | **12.68 ms** / **18.75 ms** | Warm aggregation + Metal present |
+| **Native Binary / DMG Size** | **3.4 MB** (`21 MB` DMG) | Self-contained `Tracer.app` (58 MB incl. arm64 DuckDB v1.5.6) |
+| **Cold Engine Startup** | **5.20 ms** · `24.4 MiB` RSS | Headless DuckDB v1.5.6 init |
+| **Cold Metal First Frame + Shaders** | **72.73 ms** · `66.5 MiB` RSS | CoreText + `5.70 ms` MSL shader load + Metal present |
+| **Animated Chart Morph (10 frames)** | **7.86 ms / frame** (~127 FPS) | Spring-interpolated data/axes + live Metal shaders |
+| **Drop-to-First-Insight (Gapminder 1.7k)** | **20.68 ms** | `12.9 ms` import · `0.45 ms` overview · `5.8 ms` Metal |
+| **Drop-to-First-Insight (10k × 7)** | **51.60 ms** | `37.8 ms` import · `2.4 ms` overview · `8.3 ms` Metal |
+| **Drop-to-First-Insight (100k × 7)** | **278.48 ms** | `242.3 ms` import · `2.6 ms` overview · `13.9 ms` Metal |
+| **Chart Switch / Filter Toggle (100k)** | **11.04 ms** / **14.01 ms** | Cached query + layout + custom Metal shaders |
+| **Chart Switch / Filter Toggle (1M)** | **13.88 ms** / **21.28 ms** | Warm aggregation + Metal present |
 | **Hover Redraw Deduplication** | **1 / 100 events** | 100 same-bar pointer moves trigger 1 state revision |
-| **1M-Row `ui.VList` Jump to Row 500k** | **57.86 ms** | Windowed DuckDB fetch + virtualized list step |
+| **1M-Row `ui.VList` Jump to Row 500k** | **56.95 ms** | Windowed DuckDB fetch + virtualized list step |
 
 ## Keyboard Shortcuts
 

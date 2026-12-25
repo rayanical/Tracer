@@ -213,7 +213,11 @@ pub enum Msg {
     SetModelTier(ai.ModelTier)
     ToggleSendSamples
 
-    // System wake / background workers / drag-drop / toast
+    // System wake / background workers / drag-drop / toast / lighting & motion
+    WindowChanged(ui.WindowInfo)
+    PointerMove { nx: f32, ny: f32 }
+    ToggleReduceMotion
+    AnimTick
     PollWorkers
     PollDrop
     DismissToast
@@ -287,6 +291,13 @@ pub struct AppState {
     pub pending_db: Vec<WorkerCmd> = []
     pub pending_ai: Vec<AiCmd> = []
 
+    // Cursor-reactive studio light rig & smooth physical chart morphing
+    pub light_rig: LightRig = LightRig.new()
+    pub chart_morph: ChartMorph = ChartMorph.new()
+    pub last_pointer_cell_x: i32 = -1
+    pub last_pointer_cell_y: i32 = -1
+    pub shader_installed: bool = false
+
     // Monotonic stamp for memo invalidation
     pub ui_rev: u64 = 1u64
     pub now_ns: u64 = 0u64
@@ -295,6 +306,53 @@ pub struct AppState {
 pub fn AppState.has_pending_work(s: AppState) -> bool {
     s.import_busy || s.query_busy || s.table_busy || s.drilldown_loading
         || s.ai_busy || s.pending_db_count > 0u64 || s.pending_ai_count > 0u64
+}
+
+pub fn AppState.is_fast_animating(s: AppState) -> bool {
+    !s.light_rig.reduce_motion && (s.chart_morph.active || s.light_rig.needs_fast_frames())
+}
+
+pub fn AppState.light_x(s: AppState) -> f32 {
+    s.light_rig.cursor_x.value
+}
+
+pub fn AppState.light_phase(s: AppState) -> f32 {
+    s.light_rig.ambient_phase
+}
+
+pub fn AppState.sync_reduce_motion(mut s: AppState, reduce: bool) {
+    s.light_rig.reduce_motion = reduce
+    if reduce {
+        s.light_rig.cursor_x.snap(LIGHT_DEFAULT_X)
+        s.light_rig.cursor_y.snap(LIGHT_DEFAULT_Y)
+        s.light_rig.ambient_phase = 0.0
+        s.chart_morph.from_points = []
+        s.chart_morph.progress.snap(1.0)
+        s.chart_morph.active = false
+    } else {
+        s.light_rig.last_input_ns = s.now_ns
+        s.light_rig.last_tick_ns = s.now_ns
+    }
+    s.bump_rev()
+}
+
+pub fn AppState.step_animations(mut s: AppState, now_ns: u64) -> bool {
+    let prev_ns = s.light_rig.last_tick_ns
+    let dt: f32 = if prev_ns > 0u64 && now_ns > prev_ns {
+        let elapsed = (now_ns - prev_ns).to_f64() / 1_000_000_000.0
+        let raw = elapsed.to_f32()
+        if raw < 0.001 { 0.001 } else if raw > 0.04 { 0.04 } else { raw }
+    } else {
+        0.016
+    }
+    let light_dirty = s.light_rig.step(now_ns)
+    let morph_dirty = s.chart_morph.step(dt)
+    if light_dirty || morph_dirty {
+        s.bump_rev()
+        true
+    } else {
+        false
+    }
 }
 
 pub fn AppState.has_any_api_key(s: AppState) -> bool {
@@ -329,7 +387,7 @@ pub fn AppState.active_chart(s: AppState) -> Option<engine.AggregateResult> {
 }
 
 pub fn prompt_input_id() -> ui.Id {
-    ui.key("app_root").child("shell").child("main").child("prompt_layer").child("prompt_pill").child("prompt_input")
+    ui.key("app_root").child("shell").child("main").child("workspace_shell").child("prompt_bar").child("prompt_input")
 }
 
 pub fn AppState.bump_rev(mut s: AppState) {
@@ -493,6 +551,8 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             if gen < s.query_gen { return }
             s.query_busy = false
             if s.active_idx is .Some(idx) && idx < s.tabs.len() && s.tabs[idx].meta.id == chart.dataset_id {
+                let prev_chart = s.tabs[idx].current_chart.clone()
+                s.chart_morph.begin(prev_chart, chart.clone(), s.light_rig.reduce_motion)
                 s.tabs[idx].current_chart = .Some(move chart)
                 s.tabs[idx].chart_gen += 1u64
                 if move insights is .Some(list) {
@@ -708,6 +768,11 @@ pub fn handle_msg(
         }
         .SelectDataset(idx) => {
             if idx < s.tabs.len() {
+                let prev_chart = s.active_chart()
+                let next_chart = s.tabs[idx].current_chart.clone()
+                if move next_chart is .Some(nc) {
+                    s.chart_morph.begin(prev_chart, nc, s.light_rig.reduce_motion)
+                }
                 s.active_idx = .Some(idx)
                 s.active_popover = .None
                 s.point_action_idx = .None
@@ -956,6 +1021,11 @@ pub fn handle_msg(
             s.hover_point = idx
             s.hover_anchor_x = anchor_x
             s.hover_anchor_y = anchor_y
+            if idx is .Some(_) {
+                let nx = anchor_x / 1000.0
+                let ny = anchor_y / 460.0
+                s.light_rig.on_pointer(nx, ny, s.now_ns)
+            }
             s.bump_rev()
         }
         .ChartClickPoint { idx, anchor_x, anchor_y } => {
@@ -1234,6 +1304,25 @@ pub fn handle_msg(
             s.bump_rev()
         }
 
+        .WindowChanged(info) => {
+            s.light_rig.on_focus(info.focused, s.now_ns)
+        }
+        .PointerMove { nx, ny } => {
+            let cx = (nx * 64.0).to_i32()
+            let cy = (ny * 64.0).to_i32()
+            if cx != s.last_pointer_cell_x || cy != s.last_pointer_cell_y {
+                s.last_pointer_cell_x = cx
+                s.last_pointer_cell_y = cy
+                s.light_rig.on_pointer(nx, ny, s.now_ns)
+                s.bump_rev()
+            }
+        }
+        .ToggleReduceMotion => {
+            s.sync_reduce_motion(!s.light_rig.reduce_motion)
+        }
+        .AnimTick => {
+            let _ = s.step_animations(s.now_ns)
+        }
         .PollWorkers => {}
         .PollDrop => {}
         .DismissToast => {

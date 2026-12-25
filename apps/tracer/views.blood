@@ -1,67 +1,330 @@
 namespace tracer
 
-// Apple Preview × Linear × Raycast desktop UI built on Blood UI's Obsidian Optics Metal engine.
-// Uses `v.vp()` exclusively (never `v.width()` / `v.height()`) and memoizes stable subtrees.
+// Tracer 3.0 — Obsidian, Black Chrome, Smoked Glass & Polished Red Chrome desktop instrument.
+// Uses `v.vp()` exclusively (never `v.width()` / `v.height()`) and keeps `opacity == 1.0`
+// on all custom-material glass quads so `GlassRim.wash` preset selection stays exact.
 
-pub const SIDEBAR_W: f32 = 228.0
-pub const TITLEBAR_H: f32 = 48.0
+pub const SIDEBAR_W: f32 = 220.0
+pub const TITLEBAR_H: f32 = 56.0
 
-priv fn rim_drop_idle() -> ui.GlassRim {
-    ui.GlassRim {
-        width: 1.25,
-        glow_spread: 22.0,
-        glow: 0.16,
-        prism: 0.45,
-        sheen: 0.65,
-        corner: 0.55,
-        wash: 0.04,
+priv fn hairline_col(is_dark: bool) -> ui.Color {
+    if is_dark {
+        ui.Color.srgb(28u8, 29u8, 34u8, 1.0) // #1C1D22
+    } else {
+        ui.Color.srgb(220u8, 223u8, 229u8, 1.0)
     }
 }
 
-priv fn rim_drop_active() -> ui.GlassRim {
-    ui.GlassRim {
-        width: 1.8,
-        glow_spread: 32.0,
-        glow: 0.34,
-        prism: 0.75,
-        sheen: 0.90,
-        corner: 0.70,
-        wash: 0.08,
+priv fn soft_hairline_col(is_dark: bool) -> ui.Color {
+    if is_dark {
+        ui.Color.srgb(26u8, 27u8, 31u8, 1.0) // #1A1B1F
+    } else {
+        ui.Color.srgb(226u8, 228u8, 233u8, 1.0)
     }
 }
 
-priv fn rim_prompt_active() -> ui.GlassRim {
-    ui.GlassRim {
-        width: 1.35,
-        glow_spread: 18.0,
-        glow: 0.22,
-        prism: 0.55,
-        sheen: 0.75,
-        corner: 0.60,
-        wash: 0.04,
+priv fn black_chrome_style(
+    mut v: ui.View<Msg>,
+    is_dark: bool,
+    lx: f32,
+    phase: f32,
+    intensity: f32,
+    radius: f32,
+    corners: ui.CornerShape,
+    pad: ui.Insets,
+    overlay: bool,
+    frost: f32,
+) -> ui.StyleId {
+    let bg = if is_dark {
+        ui.Color.srgb(11u8, 11u8, 14u8, if overlay { 0.94 } else { 0.98 })
+    } else {
+        ui.Color.srgb(241u8, 243u8, 246u8, if overlay { 0.96 } else { 0.98 })
+    }
+    let border = if is_dark {
+        ui.Color.srgb(48u8, 52u8, 60u8, 0.85)
+    } else {
+        ui.Color.srgb(200u8, 205u8, 214u8, 0.90)
+    }
+    v.style(ui.Style {
+        bg: .Some(bg),
+        border_w: 1.0,
+        border: .Some(border),
+        radius,
+        corners,
+        pad,
+        overlay,
+        blocks_input: overlay,
+        frost: if overlay { frost } else { 0.0 },
+        glass: .Surface,
+        glass_rim: .Some(rim_black_chrome(lx, phase, intensity)),
+        shadow_blur: if overlay { 22.0 } else { 10.0 },
+        shadow_dy: if overlay { 10.0 } else { 4.0 },
+        shadow_alpha: if is_dark { if overlay { 0.56 } else { 0.34 } } else { if overlay { 0.16 } else { 0.06 } },
+    })
+}
+
+priv fn red_chrome_card_style(
+    mut v: ui.View<Msg>,
+    is_dark: bool,
+    lx: f32,
+    phase: f32,
+    intensity: f32,
+    radius: f32,
+    pad: ui.Insets,
+    overlay: bool,
+    frost: f32,
+) -> ui.StyleId {
+    let bg = if is_dark {
+        ui.Color.srgb(11u8, 11u8, 14u8, if overlay { 0.96 } else { 0.98 })
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, if overlay { 0.98 } else { 0.99 })
+    }
+    let border = if is_dark {
+        ui.Color.srgb(184u8, 32u8, 42u8, 0.90)
+    } else {
+        ui.Color.srgb(212u8, 25u8, 38u8, 0.72)
+    }
+    v.style(ui.Style {
+        bg: .Some(bg),
+        border_w: 1.15,
+        border: .Some(border),
+        radius,
+        corners: .Squircle,
+        pad,
+        overlay,
+        blocks_input: overlay,
+        frost: if overlay { frost } else { 0.0 },
+        glass: .Surface,
+        glass_rim: .Some(rim_red_chrome_card(lx, phase, intensity)),
+        shadow_blur: if overlay { 28.0 } else { 16.0 },
+        shadow_dy: if overlay { 12.0 } else { 6.0 },
+        shadow_alpha: if is_dark { if overlay { 0.60 } else { 0.42 } } else { if overlay { 0.18 } else { 0.08 } },
+    })
+}
+
+priv fn ruby_chrome_pill_style(
+    mut v: ui.View<Msg>,
+    is_dark: bool,
+    lx: f32,
+    phase: f32,
+    intensity: f32,
+    radius: f32,
+    corners: ui.CornerShape,
+    pad: ui.Insets,
+    font: ui.Font,
+) -> ui.StyleId {
+    let bg = if is_dark {
+        ui.Color.srgb(38u8, 10u8, 14u8, 0.98) // deep dark ruby chrome
+    } else {
+        ui.Color.srgb(200u8, 24u8, 38u8, 0.96)
+    }
+    let hover_bg = if is_dark {
+        ui.Color.srgb(56u8, 14u8, 19u8, 1.0)
+    } else {
+        ui.Color.srgb(220u8, 32u8, 46u8, 1.0)
+    }
+    let border = if is_dark {
+        ui.Color.srgb(224u8, 52u8, 60u8, 0.92)
+    } else {
+        ui.Color.srgb(235u8, 72u8, 82u8, 0.90)
+    }
+    let text_col = if is_dark {
+        ui.Color.srgb(255u8, 108u8, 104u8, 1.0)
+    } else {
+        ui.Color.srgb(255u8, 248u8, 248u8, 1.0)
+    }
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hover_bg),
+        border_w: 1.1,
+        border: .Some(border),
+        color: .Some(text_col),
+        hover_color: .Some(ui.Color.srgb(255u8, 240u8, 240u8, 1.0)),
+        radius,
+        corners,
+        pad,
+        font,
+        glass: .Pill,
+        glass_rim: .Some(rim_ruby_chrome_pill(lx, phase, intensity)),
+        shadow_blur: 10.0,
+        shadow_dy: 3.0,
+        shadow_alpha: if is_dark { 0.40 } else { 0.14 },
+    })
+}
+
+priv fn modal_black_chrome_style(
+    mut v: ui.View<Msg>,
+    is_dark: bool,
+    lx: f32,
+    phase: f32,
+    radius: f32,
+    radii: Option<ui.CornerRadii>,
+    pad: ui.Insets,
+    dy: f32,
+    animate_enter: bool,
+) -> ui.StyleId {
+    let bg = if is_dark {
+        ui.Color.srgb(11u8, 11u8, 14u8, 0.95)
+    } else {
+        ui.Color.srgb(252u8, 252u8, 254u8, 0.98)
+    }
+    let border = if is_dark {
+        ui.Color.srgb(52u8, 56u8, 66u8, 0.88)
+    } else {
+        ui.Color.srgb(206u8, 210u8, 218u8, 0.92)
+    }
+    v.style(ui.Style {
+        bg: .Some(bg),
+        border_w: 1.0,
+        border: .Some(border),
+        radius,
+        radii,
+        corners: if radii is .Some(_) { .Rounded } else { .Squircle },
+        pad,
+        overlay: true,
+        blocks_input: true,
+        frost: 0.90,
+        glass: .Surface,
+        glass_rim: .Some(rim_black_chrome(lx, phase, 0.92)),
+        shadow_blur: 28.0,
+        shadow_dy: dy,
+        shadow_alpha: if is_dark { 0.58 } else { 0.18 },
+        animate: animate_enter,
+        fade_enter: animate_enter,
+        enter_dy: if animate_enter { 8.0 } else { 0.0 },
+    })
+}
+
+priv fn draw_chrome_segments(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    active_ix: u64,
+    width: f32,
+    height: f32,
+    is_dark: bool,
+    lx: f32,
+    phase: f32,
+    on_pick: |u64| -> Msg,
+) {
+    let outer_st = black_chrome_style(
+        mut v,
+        is_dark,
+        lx,
+        phase,
+        0.74,
+        height * 0.5,
+        .Capsule,
+        ui.Insets.all(2.0),
+        false,
+        0.0,
+    )
+    let active_txt_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(255u8, 246u8, 246u8, 1.0)),
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center),
+        text_trim: .Cap,
+    })
+    let active_box_st = v.style(ui.Style {
+        bg: .Some(if is_dark { ui.Color.srgb(42u8, 11u8, 15u8, 0.98) } else { ui.Color.srgb(204u8, 24u8, 38u8, 0.96) }),
+        hover_bg: .Some(if is_dark { ui.Color.srgb(58u8, 15u8, 20u8, 1.0) } else { ui.Color.srgb(220u8, 32u8, 46u8, 1.0) }),
+        border_w: 1.0,
+        border: .Some(if is_dark { ui.Color.srgb(224u8, 52u8, 60u8, 0.92) } else { ui.Color.srgb(235u8, 72u8, 82u8, 0.90) }),
+        radius: (height - 4.0) * 0.5,
+        corners: .Capsule,
+        glass: .Pill,
+        glass_rim: .Some(rim_ruby_chrome_pill(lx, phase, 1.0)),
+    })
+    let idle_col = if is_dark { ui.Color.srgb(166u8, 170u8, 180u8, 1.0) } else { ui.Color.srgb(82u8, 88u8, 102u8, 1.0) }
+    let idle_hover_col = if is_dark { ui.Color.srgb(240u8, 242u8, 246u8, 1.0) } else { ui.Color.srgb(17u8, 19u8, 24u8, 1.0) }
+    let idle_txt_st = v.style(ui.Style {
+        color: .Some(idle_col),
+        hover_color: .Some(idle_hover_col),
+        font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center),
+        text_trim: .Cap,
+    })
+    let idle_box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(if is_dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.05) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.05) }),
+        radius: (height - 4.0) * 0.5,
+        corners: .Capsule,
+    })
+
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, gap: 2.0, align: .Center, style: outer_st }) { mut v =>
+        for i in 0..labels.len() {
+            let is_act = i == active_ix
+            v.row_ix(i, ui.Box {
+                w: .Fill,
+                h: .Fill,
+                align: .Center,
+                justify: .Center,
+                style: if is_act { active_box_st } else { idle_box_st },
+            }) { mut v =>
+                v.text("lbl", labels[i], if is_act { active_txt_st } else { idle_txt_st })
+            }
+            v.on_click(on_pick(i))
+        }
     }
 }
 
-priv fn rim_modal_accent() -> ui.GlassRim {
-    ui.GlassRim {
-        width: 1.2,
-        glow_spread: 16.0,
-        glow: 0.14,
-        prism: 0.38,
-        sheen: 0.60,
-        corner: 0.50,
-        wash: 0.03,
+priv fn draw_chrome_switch(
+    mut v: ui.View<Msg>,
+    key: str,
+    checked: bool,
+    move msg: Msg,
+    is_dark: bool,
+    lx: f32,
+    phase: f32,
+) {
+    let track_st = if checked {
+        ruby_chrome_pill_style(
+            mut v,
+            is_dark,
+            lx,
+            phase,
+            1.0,
+            11.0,
+            .Capsule,
+            ui.Insets.all(2.0),
+            ui.Font.body(),
+        )
+    } else {
+        black_chrome_style(
+            mut v,
+            is_dark,
+            lx,
+            phase,
+            0.70,
+            11.0,
+            .Capsule,
+            ui.Insets.all(2.0),
+            false,
+            0.0,
+        )
     }
-}
-
-priv fn mix_alpha(c: ui.Color, a: f32) -> ui.Color {
-    c.with_alpha(a)
+    let knob_st = v.style(ui.Style {
+        bg: .Some(if checked { ui.Color.srgb(255u8, 244u8, 244u8, 1.0) } else if is_dark { ui.Color.srgb(176u8, 180u8, 190u8, 1.0) } else { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }),
+        radius: 7.0,
+        corners: .Circle,
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: 40.0 },
+        h: .Fixed { pt: 22.0 },
+        align: .Center,
+        justify: if checked { .End } else { .Start },
+        pad: ui.Insets.xy(3.0, 0.0),
+        style: track_st,
+    }) { mut v =>
+        v.rect("knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: knob_st })
+    }
+    v.on_click(move msg)
 }
 
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let pal = if s.dark_mode { viz.Palette.dark() } else { viz.Palette.light() }
     let theme: ui.tokens.Theme = if s.dark_mode { .Dark } else { .Light }
     let vp = v.vp()
+    let lx = s.light_x()
+    let phase = s.light_phase()
 
     let root_st = v.style(ui.Style { bg: .Some(ui_col(pal.bg_base)) })
     let base_stamp = (if s.dark_mode { 1u64 } else { 0u64 }) | (if s.sidebar_open { 2u64 } else { 0u64 })
@@ -69,7 +332,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let title_stamp = base_stamp ^ ((if s.view_mode == .Table { 1u64 } else { 0u64 }) << 4) ^ (s.tabs.len() << 6) ^ ((s.active_idx ?? 999u64) << 14) ^ (s.ui_rev << 20)
 
     v.stack("app_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        // Global keyboard shortcuts
+        // Global keyboard shortcuts preserved verbatim
         let any_modal = s.settings_open || s.onboarding_open || s.drilldown_open
         v.key(ui.KeyIn.Char { ch: 92u32 }, ui.Mods { cmd: true }, .ToggleSidebar)        // Cmd+\
         v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, .OpenFileDialog)      // Cmd+O
@@ -92,179 +355,227 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         v.row("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if s.sidebar_open {
                 if v.begin_memo("sidebar_memo", sidebar_stamp) is .Some(mg) {
-                    draw_sidebar(s, mut v, pal, theme)
+                    draw_sidebar(s, mut v, pal, lx, phase)
                     v.end_memo(move mg)
                 }
             }
 
             v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if v.begin_memo("titlebar_memo", title_stamp) is .Some(tg) {
-                    draw_titlebar(s, mut v, pal, theme)
+                    draw_titlebar(s, mut v, pal, lx, phase)
                     v.end_memo(move tg)
                 }
 
-                // Active canvas
                 let main_w = if s.sidebar_open { vp.w - SIDEBAR_W } else { vp.w }
                 let body_h = if vp.h > TITLEBAR_H { vp.h - TITLEBAR_H } else { 320.0 }
 
                 if s.active_tab() is .None {
                     if !s.onboarding_open {
-                        draw_empty_canvas(s, mut v, pal, theme, main_w, body_h)
+                        draw_empty_canvas(s, mut v, pal, theme, lx, phase)
                     } else {
                         v.spacer("ob_bg", .Fill, .Fill)
                     }
-                } else {
-                    match s.view_mode {
-                        .Chart => draw_chart_workspace(s, mut v, pal, theme, main_w, body_h)
-                        .Table => draw_table_workspace(s, mut v, pal, theme, main_w, body_h)
+                } else if s.active_tab() is .Some(tab) {
+                    let pad_x: f32 = if main_w > 860.0 { 36.0 } else { 22.0 }
+                    v.stack("workspace_layer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.col("workspace_shell", ui.Box {
+                            w: .Fill,
+                            h: .Fill,
+                            pad: ui.Insets { top: 0.0, right: pad_x, bottom: 20.0, left: pad_x },
+                        }) { mut v =>
+                            match s.view_mode {
+                                .Chart => draw_chart_workspace(s, tab, mut v, pal, theme, lx, phase, main_w - pad_x * 2.0, body_h - 92.0)
+                                .Table => draw_table_workspace(s, tab, mut v, pal, lx, phase, main_w - pad_x * 2.0, body_h - 92.0)
+                            }
+                            draw_command_bar(s, mut v, pal, lx, phase)
+                        }
+
+                        // Follow-up suggestion strip appears ONLY when command bar is focused and empty!
+                        if s.prompt_focused && s.prompt_text.is_empty() && !tab.follow_ups.is_empty()
+                            && !s.drilldown_open && !s.settings_open && !s.onboarding_open && s.view_mode == .Chart
+                        {
+                            draw_followup_overlay(tab, mut v, pal, s.dark_mode, lx, phase, pad_x)
+                        }
                     }
                 }
             }
         }
 
-        // Header & export & chart-point frosted popovers
+        // Frosted popovers (Chart Controls / Axis / Export / Point Actions)
         if s.active_popover != .None {
-            draw_active_popover(s, mut v, pal, theme, vp)
+            draw_active_popover(s, mut v, pal, lx, phase, vp)
         }
 
-        // Bottom drill-down source-rows drawer
+        // Frosted drill-down source-rows drawer
         if s.drilldown_open {
-            draw_drilldown_drawer(s, mut v, pal, theme, vp)
+            draw_drilldown_drawer(s, mut v, pal, theme, lx, phase, vp)
         }
 
-        // Compact Cmd+, Settings modal (NOT a tab!)
+        // Compact Cmd+, Settings modal
         if s.settings_open {
-            draw_settings_modal(s, mut v, pal, theme)
+            draw_settings_modal(s, mut v, pal, lx, phase)
         }
 
         // First-run BYOK Onboarding modal
         if s.onboarding_open {
-            draw_onboarding_modal(s, mut v, pal, theme)
+            draw_onboarding_modal(s, mut v, pal, lx, phase)
         }
 
-        // Transient floating auto-dismissing toast pill (no bottom status bar!)
+        // Transient floating auto-dismissing toast pill
         if !s.toast_msg.is_empty() {
-            draw_toast_pill(s, mut v, pal)
+            draw_toast_pill(s, mut v, pal, lx, phase)
         }
     }
 }
 
 // ============================================================================
-// 1. Collapsible 216pt Vertical Sidebar (Cmd+\)
+// 1. Left Sidebar (220pt, collapsible with Cmd+\)
 // ============================================================================
 
-priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, lx: f32, phase: f32) {
     let side_st = v.style(ui.Style {
         bg: .Some(ui_col(pal.bg_sunken)),
-        pad: ui.Insets { top: 40.0, right: 10.0, bottom: 12.0, left: 10.0 },
+        pad: ui.Insets { top: 40.0, right: 14.0, bottom: 14.0, left: 14.0 },
     })
-    let border_st = v.style(ui.Style { bg: .Some(ui_col(pal.border)) })
-    let brand_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
-    let sec_st = v.style(ui.Style { color: .Some(ui_col(pal.text_faint)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
-    let row_name_active = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
-    let row_name_idle = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
-    let row_meta_st = v.style(ui.Style { color: .Some(ui_col(pal.text_faint)), font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO) })
-    let pill_st = v.style(ui.Style { bg: .Some(ui_col(pal.accent)), radius: 1.0 })
-    let action_st = v.style(ui.Style {
+    let border_st = v.style(ui.Style { bg: .Some(hairline_col(s.dark_mode)) })
+    let div_st = v.style(ui.Style { bg: .Some(soft_hairline_col(s.dark_mode)) })
+    let brand_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(18.0, ui.FACE_LIGHT),
+    })
+    let add_btn_st = black_chrome_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        0.85,
+        8.0,
+        .Squircle,
+        ui.Insets.all(0.0),
+        false,
+        0.0,
+    )
+    let icon_btn_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui_col(pal.bg_elevated)),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.06) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.06) }),
         radius: 7.0,
-        pad: ui.Insets.xy(8.0, 6.0),
+    })
+    let name_active_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+    })
+    let name_idle_st = v.style(ui.Style {
+        color: .Some(if s.dark_mode { ui.Color.srgb(174u8, 178u8, 188u8, 1.0) } else { ui_col(pal.text_muted) }),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let shape_st = v.style(ui.Style {
         color: .Some(ui_col(pal.text_muted)),
-        hover_color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
     })
-    let close_x_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui_col(pal.bg_selected)),
-        radius: 5.0,
-        pad: ui.Insets.xy(4.0, 2.0),
+    let hint_st = v.style(ui.Style {
         color: .Some(ui_col(pal.text_faint)),
-        hover_color: .Some(ui_col(pal.text_primary)),
         font: ui.Font.sized(12.0, ui.FACE_REGULAR),
     })
-    let div_st = v.style(ui.Style { bg: .Some(ui_col(pal.border).with_alpha(0.75)) })
+    let try_link_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui_col(pal.accent_soft)),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 3.0),
+        color: .Some(ui_col(pal.accent_bright)),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+    let close_x_box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.09) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.08) }),
+        radius: 5.0,
+    })
+    let close_x_ic_col = if s.dark_mode { ui.Color.srgb(142u8, 146u8, 155u8, 0.55) } else { ui.Color.srgb(110u8, 116u8, 128u8, 0.65) }
 
-    let _ = theme
     v.row("sidebar_shell", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill }) { mut v =>
-        v.col("sidebar", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: side_st }) { mut v =>
-            // Brand header (breathing room below macOS traffic lights)
-            v.row("brand", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: side_st }) { mut v =>
+            // Brand header: stepped red-chrome logo + light "Tracer" + Black Chrome `+` button
+            v.row("brand_row", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
                 draw_tracer_logo(mut v, 22.0, s.dark_mode)
-                v.text("title", "Tracer", brand_st)
-            }
-
-            // Open dataset tabs
-            v.col("tabs_section", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-                v.row("sec_hdr", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                    v.col("lbl_box", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug }) { mut v =>
-                        v.text("lbl", "Open", sec_st)
-                    }
-                    v.space()
-                    if !s.tabs.is_empty() {
-                        v.text("cnt", "${s.tabs.len()}", row_meta_st)
-                    }
-                }
-
-                if s.tabs.is_empty() {
-                    v.col("empty_hint", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 8.0) }) { mut v =>
-                        v.text("t", "No datasets open", row_meta_st)
-                    }
-                } else {
-                    v.scroll("tab_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
-                        for i in 0..s.tabs.len() {
-                            let tab = s.tabs[i]
-                            let active = match s.active_idx { .Some(ai) => ai == i, .None => false }
-                            let item_st = v.style(ui.Style {
-                                bg: .Some(if active { ui_col(pal.bg_elevated) } else { ui.Color.clear() }),
-                                hover_bg: .Some(ui_col(pal.bg_elevated).with_alpha(0.65)),
-                                radius: 7.0,
-                                pad: ui.Insets { left: 2.0, top: 5.0, right: 4.0, bottom: 5.0 },
-                            })
-                            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: item_st }) { mut v =>
-                                // Active 2pt vermilion indicator pill
-                                if active {
-                                    v.rect("pill", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 20.0 }, style: pill_st })
-                                } else {
-                                    v.spacer("pill_sp", .Fixed { pt: 2.0 }, .Fixed { pt: 20.0 })
-                                }
-                                v.system_symbol(
-                                    "fmt_ic",
-                                    dataset_sf_symbol(tab.meta.format),
-                                    14.0,
-                                    12.0,
-                                    1u8,
-                                    .Color { color: if active { ui_col(pal.accent) } else { ui_col(pal.text_faint) } },
-                                )
-                                v.col("meta_col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                                    v.text("nm", truncate_middle_safe(tab.meta.name, 18u64), if active { row_name_active } else { row_name_idle })
-                                    v.text("sh", format_shape_compact(tab.meta.row_count, tab.meta.columns.len()), row_meta_st)
-                                }
-                                v.button_box("close_tab", "×", .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }, close_x_st, .CloseDataset(i))
-                            }
-                            v.on_click(.SelectDataset(i))
-                        }
-                    }
-                }
-            }
-
-            // Bottom quick actions + Theme + Settings
-            v.col("sidebar_footer", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
-                v.spacer("sp_top", .Fixed { pt: 0.0 }, .Fixed { pt: 4.0 })
-                v.row("open_file", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: action_st }) { mut v =>
-                    v.system_symbol("ic", "plus", 14.0, 12.0, 1u8, .Color { color: ui_col(pal.text_muted) })
-                    v.text("lb", "Open file", row_name_idle)
-                    v.space()
-                    v.text_box("sc", "⌘O", .Fixed { pt: 36.0 }, .Hug, v.style(ui.Style { color: .Some(ui_col(pal.text_faint)), font: ui.Font.aligned(10.5, ui.FACE_TABULAR_MONO, .Right) }))
+                v.text("brand_name", "Tracer", brand_st)
+                v.space()
+                v.row("add_btn", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: add_btn_st }) { mut v =>
+                    v.system_symbol("ic", "plus", 13.0, 12.0, 1u8, .Color { color: if s.dark_mode { ui.Color.srgb(228u8, 230u8, 236u8, 1.0) } else { ui_col(pal.text_primary) } })
                 }
                 v.on_click(.OpenFileDialog)
+            }
 
-                v.row("open_sample", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: action_st }) { mut v =>
-                    v.system_symbol("ic", "sparkles", 14.0, 11.5, 1u8, .Color { color: ui_col(pal.text_muted) })
-                    v.text("lb", "Open sample", row_name_idle)
+            // Open Datasets Vertical Stack (generous obsidian negative space below)
+            v.scroll("tab_list", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                if s.tabs.is_empty() {
+                    v.col("empty_side", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(6.0, 8.0) }) { mut v =>
+                        v.text("t", "No datasets open", hint_st)
+                        v.button_styled("side_sample", "Try sample", try_link_st, .OpenSampleGapminder)
+                    }
+                } else {
+                    for i in 0..s.tabs.len() {
+                        let tab = s.tabs[i]
+                        let active = match s.active_idx { .Some(ai) => ai == i, .None => false }
+                        let card_st = if active {
+                            red_chrome_card_style(
+                                mut v,
+                                s.dark_mode,
+                                lx,
+                                phase,
+                                1.05,
+                                12.0,
+                                ui.Insets { left: 12.0, top: 10.0, right: 6.0, bottom: 10.0 },
+                                false,
+                                0.0,
+                            )
+                        } else {
+                            black_chrome_style(
+                                mut v,
+                                s.dark_mode,
+                                lx,
+                                phase,
+                                0.55,
+                                12.0,
+                                .Squircle,
+                                ui.Insets { left: 12.0, top: 10.0, right: 6.0, bottom: 10.0 },
+                                false,
+                                0.0,
+                            )
+                        }
+                        let ic_col = if active {
+                            if s.dark_mode { ui.Color.srgb(228u8, 230u8, 236u8, 1.0) } else { ui_col(pal.accent) }
+                        } else {
+                            ui_col(pal.text_muted)
+                        }
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center, style: card_st }) { mut v =>
+                            v.system_symbol("fmt_ic", dataset_sf_symbol(tab.meta.format), 15.0, 13.0, 1u8, .Color { color: ic_col })
+                            v.col("meta_col", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("nm", truncate_middle_safe(tab.meta.name, 16u64), if active { name_active_st } else { name_idle_st })
+                                v.text("sh", format_shape_full(tab.meta.row_count, tab.meta.columns.len()), shape_st)
+                            }
+                            v.row("close_tab", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: close_x_box_st }) { mut v =>
+                                v.system_symbol("xic", "xmark", 8.5, 8.5, 1u8, .Color { color: close_x_ic_col })
+                            }
+                            v.on_click(.CloseDataset(i))
+                        }
+                        v.on_click(.SelectDataset(i))
+                    }
                 }
-                v.on_click(.OpenSampleGapminder)
+            }
+
+            // Serene footer matching reference: gear bottom-left, moon/sun bottom-right
+            v.col("sidebar_footer", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                v.row("foot_icons", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                    v.row("settings_side", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                        v.system_symbol("ic", "gearshape", 16.0, 14.5, 1u8, .Color { color: if s.dark_mode { ui.Color.srgb(198u8, 202u8, 210u8, 1.0) } else { ui_col(pal.text_muted) } })
+                    }
+                    v.on_click(.ToggleSettings)
+                    v.space()
+                    v.row("theme_side", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                        v.system_symbol("ic", if s.dark_mode { "moon" } else { "sun.max" }, 16.0, 14.5, 1u8, .Color { color: if s.dark_mode { ui.Color.srgb(198u8, 202u8, 210u8, 1.0) } else { ui_col(pal.text_muted) } })
+                    }
+                    v.on_click(.ToggleTheme)
+                }
             }
         }
         v.rect("side_border", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: border_st })
@@ -272,34 +583,44 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: 
 }
 
 // ============================================================================
-// 2. Unified Quiet Titlebar (48pt)
+// 2. Top Header Bar (56pt, 1px hairline)
 // ============================================================================
 
-priv fn draw_titlebar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
-    let left_pad: f32 = if s.sidebar_open { 14.0 } else { 78.0 }
+priv fn draw_titlebar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, lx: f32, phase: f32) {
+    let left_pad: f32 = if s.sidebar_open { 32.0 } else { 82.0 }
     let bar_st = v.style(ui.Style {
         bg: .Some(ui_col(pal.bg_base)),
-        pad: ui.Insets { top: 0.0, right: 16.0, bottom: 0.0, left: left_pad },
+        pad: ui.Insets { top: 0.0, right: 28.0, bottom: 0.0, left: left_pad },
     })
-    let line_st = v.style(ui.Style { bg: .Some(ui_col(pal.border).with_alpha(0.85)) })
+    let line_st = v.style(ui.Style { bg: .Some(hairline_col(s.dark_mode)) })
     let icon_btn_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui_col(pal.bg_elevated)),
-        radius: 6.0,
-        pad: ui.Insets.xy(7.0, 6.0),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.06) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.06) }),
+        radius: 7.0,
     })
-    let title_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD) })
-    let meta_st = v.style(ui.Style { color: .Some(ui_col(pal.text_faint)), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD),
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_muted)),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let ic_col = if s.dark_mode { ui.Color.srgb(206u8, 210u8, 218u8, 1.0) } else { ui_col(pal.text_muted) }
 
     v.col("titlebar_wrap", ui.Box { w: .Fill, h: .Fixed { pt: TITLEBAR_H } }) { mut v =>
-        v.row("titlebar", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, style: bar_st }) { mut v =>
-            v.row("sb_toggle", ui.Box { w: .Hug, h: .Hug, align: .Center, style: icon_btn_st }) { mut v =>
-                v.system_symbol("ic", "sidebar.left", 16.0, 14.0, 1u8, .Color { color: ui_col(pal.text_muted) })
+        v.row("titlebar", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+            if !s.sidebar_open {
+                v.row("sb_expand", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                    v.system_symbol("ic", "sidebar.left", 15.0, 14.0, 1u8, .Color { color: ic_col })
+                }
+                v.on_click(.ToggleSidebar)
             }
-            v.on_click(.ToggleSidebar)
 
             if s.active_tab() is .Some(tab) {
-                v.text("ds_name", truncate_middle_safe(tab.meta.name, 34u64), title_st)
+                v.system_symbol("tb_ic", dataset_sf_symbol(tab.meta.format), 15.0, 13.5, 1u8, .Color { color: ic_col })
+                v.text("ds_name", truncate_middle_safe(tab.meta.name, 36u64), title_st)
+                v.spacer("meta_gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
                 v.text("ds_meta", format_shape_full(tab.meta.row_count, tab.meta.columns.len()), meta_st)
             } else {
                 v.text("ds_name", "Tracer", title_st)
@@ -309,467 +630,467 @@ priv fn draw_titlebar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme:
 
             if s.active_tab() is .Some(_) {
                 let seg_ix: u64 = if s.view_mode == .Table { 1u64 } else { 0u64 }
-                ui.kit.segments(mut v, "mode_seg", ["Chart", "Table"], seg_ix, 132.0, theme, |ix| {
+                draw_chrome_segments(mut v, "mode_seg", ["Chart", "Table"], seg_ix, 146.0, 32.0, s.dark_mode, lx, phase, |ix| {
                     if ix == 1u64 { Msg.SetViewMode(.Table) } else { Msg.SetViewMode(.Chart) }
                 })
 
-                v.row("export_btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: icon_btn_st }) { mut v =>
-                    v.system_symbol("ic", "square.and.arrow.up", 16.0, 13.5, 1u8, .Color { color: ui_col(pal.text_muted) })
+                v.spacer("tb_r_gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+
+                v.row("export_btn", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                    v.system_symbol("ic", "square.and.arrow.up", 15.0, 14.0, 1u8, .Color { color: ic_col })
                 }
                 v.on_click(.OpenPopover(.Export))
-            }
 
-            v.row("theme_tb", ui.Box { w: .Hug, h: .Hug, align: .Center, style: icon_btn_st }) { mut v =>
-                v.system_symbol("ic", if s.dark_mode { "sun.max" } else { "moon" }, 16.0, 13.5, 1u8, .Color { color: ui_col(pal.text_muted) })
+                v.row("more_btn", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                    v.system_symbol("ic", "ellipsis", 16.0, 14.5, 1u8, .Color { color: ic_col })
+                }
+                v.on_click(.OpenPopover(.More))
             }
-            v.on_click(.ToggleTheme)
-
-            v.row("settings_tb", ui.Box { w: .Hug, h: .Hug, align: .Center, style: icon_btn_st }) { mut v =>
-                v.system_symbol("ic", "gearshape", 16.0, 13.5, 1u8, .Color { color: ui_col(pal.text_muted) })
-            }
-            v.on_click(.ToggleSettings)
         }
         v.rect("tb_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
     }
 }
 
 // ============================================================================
-// 3. Empty State (Obsidian Optics Liquid Glass Drop Canvas)
-// ============================================================================
-
-priv fn draw_empty_canvas(
-    s: AppState,
-    mut v: ui.View<Msg>,
-    pal: viz.Palette,
-    theme: ui.tokens.Theme,
-    width: f32,
-    height: f32,
-) {
-    let _ = width
-    let _ = height
-    let dragging = s.is_dragging_file
-    let rim = if dragging { rim_drop_active() } else { rim_drop_idle() }
-    let card_st = v.style(ui.Style {
-        bg: .Some(if s.dark_mode {
-            ui_col(pal.bg_surface).with_alpha(if dragging { 0.88 } else { 0.72 })
-        } else {
-            ui_col(pal.bg_surface).with_alpha(0.92)
-        }),
-        border_w: if dragging { 1.5 } else { 1.0 },
-        border: .Some(ui_col(pal.accent).with_alpha(if dragging { 0.85 } else { 0.42 })),
-        radius: 20.0,
-        corners: .Squircle,
-        pad: ui.Insets.xy(48.0, 56.0),
-        glass: .Surface,
-        glass_rim: .Some(rim),
-        shadow_blur: if dragging { 32.0 } else { 20.0 },
-        shadow_dy: 10.0,
-        shadow_alpha: if s.dark_mode { 0.45 } else { 0.08 },
-    })
-    let h_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.aligned(22.0, ui.FACE_SEMIBOLD, .Center) })
-    let sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.aligned(13.5, ui.FACE_REGULAR, .Center) })
-    let primary_btn = v.style(ui.Style {
-        bg: .Some(ui_col(pal.accent)),
-        hover_bg: .Some(ui_col(pal.accent_bright)),
-        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
-        radius: 8.0,
-        pad: ui.Insets.xy(16.0, 8.0),
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
-    })
-    let ghost_btn = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_elevated)),
-        hover_bg: .Some(ui_col(pal.bg_selected)),
-        border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
-        color: .Some(ui_col(pal.text_primary)),
-        radius: 8.0,
-        pad: ui.Insets.xy(16.0, 8.0),
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
-    })
-
-    v.col("empty_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(32.0) }) { mut v =>
-        v.col("drop_zone", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 14.0, align: .Center, style: card_st }) { mut v =>
-            if s.import_busy {
-                ui.kit.skeleton(mut v, "load_sk", .Fixed { pt: 48.0 }, .Fixed { pt: 48.0 }, 12.0, theme)
-                v.text("drop_h", "Opening dataset…", h_st)
-                v.text("drop_sub", "Profiling columns and building overview in DuckDB", sub_st)
-            } else {
-                draw_tracer_logo(mut v, 44.0, s.dark_mode)
-                v.text("drop_h", if dragging { "Release to explore" } else { "Drop any dataset to explore" }, h_st)
-                v.text("drop_sub", "CSV, TSV, Excel, JSON, or Parquet", sub_st)
-                v.spacer("btn_gap", .Fixed { pt: 0.0 }, .Fixed { pt: 6.0 })
-                v.row("empty_btns", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    v.button_styled("open_btn", "Open File  ⌘O", primary_btn, .OpenFileDialog)
-                    v.button_styled("sample_btn", "Try Gapminder Sample", ghost_btn, .OpenSampleGapminder)
-                }
-            }
-        }
-    }
-}
-
-// ============================================================================
-// 4. Hero Chart Workspace (70%+ of canvas + Direct Manipulation + Summary Strip)
+// 3. Hero Chart Workspace (Title + 4-Col KPI Strip + Obsidian Glass Chart + Insight Strip)
 // ============================================================================
 
 priv fn draw_chart_workspace(
     s: AppState,
+    tab: DatasetTabState,
     mut v: ui.View<Msg>,
     pal: viz.Palette,
     theme: ui.tokens.Theme,
-    width: f32,
-    height: f32,
+    lx: f32,
+    phase: f32,
+    inner_w: f32,
+    avail_h: f32,
 ) {
-    let .Some(tab) = s.active_tab() else { return }
     let meta = tab.meta
     let q = tab.current_query
-
-    let pad_x: f32 = if width > 820.0 { 32.0 } else { 20.0 }
-    let inner_w = if width > pad_x * 2.0 + 120.0 { width - pad_x * 2.0 } else { 320.0 }
-    // Reserve clean room so header, chart, KPI strip, insight row, follow-up chips, and floating pill NEVER overlap at 1320x840
-    let has_caption = !tab.lens_caption.is_empty()
     let has_filters = !tab.active_filters.is_empty()
-    let header_est: f32 = 88.0 + (if has_filters { 30.0 } else { 0.0 }) + (if has_caption { 28.0 } else { 0.0 })
-    let bottom_est: f32 = 248.0
-    let chart_h = if height - header_est - bottom_est > 240.0 {
-        height - header_est - bottom_est
-    } else {
-        240.0
-    }
 
-    let title_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD) })
-    let chip_st = v.style(ui.Style {
+    let title_btn_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui_col(pal.bg_elevated)),
-        radius: 6.0,
-        pad: ui.Insets.xy(8.0, 4.0),
-        color: .Some(ui_col(pal.text_muted)),
-        hover_color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-    })
-    let chip_active_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_elevated)),
-        radius: 6.0,
-        pad: ui.Insets.xy(8.0, 4.0),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.03) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.03) }),
+        radius: 8.0,
+        pad: ui.Insets.xy(2.0, 2.0),
         color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        hover_color: .Some(if s.dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { ui.Color.srgb(0u8, 0u8, 0u8, 1.0) }),
+        font: ui.Font.sized(28.0, ui.FACE_LIGHT),
     })
-    let filter_chip_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.accent_soft)),
-        hover_bg: .Some(ui_col(pal.accent).with_alpha(0.22)),
-        border_w: 1.0,
-        border: .Some(ui_col(pal.accent).with_alpha(0.40)),
-        radius: 6.0,
-        pad: ui.Insets.xy(8.0, 3.0),
+    let filter_chip_st = black_chrome_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        0.72,
+        12.0,
+        .Capsule,
+        ui.Insets.xy(10.0, 4.0),
+        false,
+        0.0,
+    )
+    let filter_txt_st = v.style(ui.Style {
         color: .Some(ui_col(pal.text_primary)),
         font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
     })
-    let caption_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
-    let undo_st = v.style(ui.Style {
+    let reset_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui_col(pal.bg_elevated)),
-        radius: 5.0,
-        pad: ui.Insets.xy(6.0, 2.0),
-        color: .Some(ui_col(pal.accent)),
+        hover_bg: .Some(ui_col(pal.accent_soft)),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 3.0),
+        color: .Some(ui_col(pal.accent_bright)),
         font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
     })
-    let chart_frame_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_surface)),
+    let hover_boost: f32 = if s.hover_point is .Some(_) { 1.18 } else { 1.0 }
+    let chart_panel_st = v.style(ui.Style {
+        bg: .Some(if s.dark_mode { ui.Color.srgb(9u8, 9u8, 11u8, 0.96) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.98) }),
         border_w: 1.0,
-        border: .Some(ui_col(pal.border).with_alpha(0.85)),
-        radius: 14.0,
-        pad: ui.Insets.xy(10.0, 10.0),
+        border: .Some(if s.dark_mode { ui.Color.srgb(56u8, 60u8, 68u8, 0.85) } else { ui.Color.srgb(206u8, 210u8, 218u8, 0.92) }),
+        radius: 16.0,
+        corners: .Squircle,
+        pad: ui.Insets { top: 14.0, right: 16.0, bottom: 12.0, left: 10.0 },
+        glass: .Surface,
+        glass_rim: .Some(rim_obsidian_panel(lx, phase, hover_boost)),
+        shadow_blur: if s.dark_mode { 28.0 } else { 18.0 },
+        shadow_dy: 12.0,
+        shadow_alpha: if s.dark_mode { 0.55 } else { 0.10 },
     })
 
     let y_key = if !q.y_axis_keys.is_empty() { q.y_axis_keys[0] } else { "__row_count__" }
     let y_fmt = if y_key == "__row_count__" { engine.ColumnFormat.Number } else { col_format_of(meta, y_key) }
     let display_title = if !q.title.is_empty() { q.title } else { friendly_chart_title(meta, q) }
 
-    v.stack("chart_stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.scroll("chart_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 20.0, right: pad_x, bottom: 112.0, left: pad_x }, gap: 14.0 }) { mut v =>
-            // Direct manipulation header (progressive disclosure — zero permanent toolbars)
-            v.col("hero_hdr", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { mut v =>
-                v.text("chart_title", display_title, title_st)
+    // Fit Title + 4-Col KPI Strip + Hero Chart Panel + Insight Strip cleanly above Command Bar
+    let chart_frame_h: f32 = if avail_h - 216.0 > 240.0 { avail_h - 216.0 } else { 240.0 }
+    let plot_h = if chart_frame_h > 40.0 { chart_frame_h - 28.0 } else { 212.0 }
+    let plot_w = if inner_w > 48.0 { inner_w - 28.0 } else { 240.0 }
 
-                v.row("chips_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
-                    let ct_st = if s.active_popover == .ChartType { chip_active_st } else { chip_st }
-                    v.button_styled("chip_ct", "${chart_type_short(q.chart_type)} ▾", ct_st, .OpenPopover(.ChartType))
-
-                    let measure_lbl = if y_key == "__row_count__" {
-                        "Count of Rows ▾"
-                    } else {
-                        "${agg_short_label(q.aggregation)} of ${col_display_label(meta, y_key)} ▾"
-                    }
-                    let y_st = if s.active_popover == .YAxis || s.active_popover == .Aggregation { chip_active_st } else { chip_st }
-                    v.button_styled("chip_y", measure_lbl, y_st, .OpenPopover(.YAxis))
-
-                    let x_lbl = if q.x_axis_key.is_empty() { "Overall ▾" } else { "by ${col_display_label(meta, q.x_axis_key)} ▾" }
-                    let x_st = if s.active_popover == .XAxis { chip_active_st } else { chip_st }
-                    v.button_styled("chip_x", x_lbl, x_st, .OpenPopover(.XAxis))
-
-                    let cmp_label = if q.compare_by.is_empty() { "Compare ▾" } else { "vs ${col_display_label(meta, q.compare_by)} ▾" }
-                    let cmp_st = if s.active_popover == .Compare || !q.compare_by.is_empty() { chip_active_st } else { chip_st }
-                    v.button_styled("chip_cmp", cmp_label, cmp_st, .OpenPopover(.Compare))
-
-                    let more_st = if s.active_popover == .More || s.active_popover == .Sort || s.active_popover == .Limit { chip_active_st } else { chip_st }
-                    v.button_styled("chip_more", "⋯", more_st, .OpenPopover(.More))
-                }
-
-                // Dismissible active filter chips
+    v.col("chart_workspace", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 16.0,
+        pad: ui.Insets { top: 24.0, right: 0.0, bottom: 16.0, left: 0.0 },
+    }) { mut v =>
+        // Hero Title + KPI Strip block
+        v.col("hero_top", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+            v.row("title_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                // Clicking the hero title opens the unified progressive-disclosure Chart Controls popover!
+                v.button_styled("chart_title_btn", display_title, title_btn_st, .OpenPopover(.More))
                 if has_filters {
-                    v.row("filters_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.row("filters_inline", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                         for fi in 0..tab.active_filters.len() {
                             let label = "${format_filter_chip(meta, tab.active_filters[fi])}  ×"
-                            v.button_styled("flt_${fi}", label, filter_chip_st, .RemoveFilter(fi))
+                            v.row("flt_${fi}", ui.Box { w: .Hug, h: .Hug, align: .Center, style: filter_chip_st }) { mut v =>
+                                v.text("ft", label, filter_txt_st)
+                            }
+                            v.on_click(.RemoveFilter(fi))
                         }
-                        v.button_styled("reset_flts", "Reset", undo_st, .ClearFilters)
-                    }
-                }
-
-                // Single-line contextual lens caption (never a multi-turn chat transcript!)
-                if has_caption {
-                    v.row("caption_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.text("cap_txt", tab.lens_caption, caption_st)
-                        if !tab.past.is_empty() {
-                            v.button_styled("cap_undo", "Undo ⌘Z", undo_st, .Undo)
-                        }
+                        v.button_styled("reset_flts", "Reset", reset_st, .ClearFilters)
                     }
                 }
             }
 
-            // Hero GPU visualization canvas
-            v.col("chart_frame", ui.Box { w: .Fill, h: .Hug, style: chart_frame_st }) { mut v =>
-                if s.query_busy || tab.current_chart is .None {
-                    if tab.current_chart is .Some(ch) {
-                        draw_gpu_chart(mut v, "hero_plot", ch, y_fmt, inner_w - 22.0, chart_h, s.dark_mode, s.hover_point, s.hover_anchor_x, s.hover_anchor_y, true)
-                    } else {
-                        v.col("chart_skel", ui.Box { w: .Fill, h: .Fixed { pt: chart_h }, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
-                            ui.kit.skeleton_lines(mut v, "sk_lines", 6u64, 18.0, 12.0, theme)
-                        }
-                    }
-                } else if tab.current_chart is .Some(ch) {
-                    draw_gpu_chart(mut v, "hero_plot", ch, y_fmt, inner_w - 22.0, chart_h, s.dark_mode, s.hover_point, s.hover_anchor_x, s.hover_anchor_y, true)
-                }
-            }
-
-            // Compact Summary Strip (3-4 KPIs separated by subtle hairlines + single standout insight)
-            draw_summary_strip(tab, mut v, pal)
+            // 4-Column Executive KPI Strip directly BELOW title and ABOVE chart
+            draw_kpi_strip(tab, mut v, pal, s.dark_mode)
         }
 
-        // Persistent Floating Raycast-Style Natural Language Pill (hidden behind modals/drawers)
-        if !s.drilldown_open && !s.settings_open && !s.onboarding_open {
-            draw_floating_prompt_layer(s, tab, mut v, pal, true)
+        // Hero Smoked Obsidian Glass Chart Container (Material 1: ObsidianChartPanel)
+        v.col("chart_frame", ui.Box { w: .Fill, h: .Fixed { pt: chart_frame_h }, justify: .Center, style: chart_panel_st }) { mut v =>
+            if tab.current_chart is .Some(ch) {
+                draw_gpu_chart_morphed(
+                    mut v,
+                    "hero_plot",
+                    ch,
+                    s.chart_morph,
+                    lx,
+                    phase,
+                    y_fmt,
+                    plot_w,
+                    plot_h,
+                    s.dark_mode,
+                    s.hover_point,
+                    s.hover_anchor_x,
+                    s.hover_anchor_y,
+                    true,
+                )
+            } else {
+                v.col("chart_skel", ui.Box { w: .Fill, h: .Fixed { pt: plot_h }, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+                    ui.kit.skeleton_lines(mut v, "sk_lines", 6u64, 18.0, 12.0, theme)
+                }
+            }
+        }
+
+        // Smoked Glass Insight Strip + Sculpted Ruby `Inspect →` Button
+        draw_insight_strip(tab, mut v, pal, s.dark_mode, lx, phase)
+    }
+}
+
+priv fn draw_kpi_strip(tab: DatasetTabState, mut v: ui.View<Msg>, pal: viz.Palette, is_dark: bool) {
+    let stats = tab.overview.stats
+    if stats.is_empty() { return }
+
+    let lbl_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_muted)),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(23.0, ui.FACE_LIGHT),
+    })
+    let accent_val_st = v.style(ui.Style {
+        color: .Some(if is_dark { ui.Color.srgb(255u8, 59u8, 69u8, 1.0) } else { ui_col(pal.accent) }),
+        font: ui.Font.sized(23.0, ui.FACE_LIGHT),
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(hairline_col(is_dark)) })
+
+    v.row("kpi_strip", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+        let count = if stats.len() > 4u64 { 4u64 } else { stats.len() }
+        for i in 0..count {
+            if i > 0u64 {
+                v.rect("sep_${i}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 38.0 }, style: sep_st })
+            }
+            let st = stats[i]
+            let kpi_val = if st.label == "Rows" {
+                format_commas(st.value.to_u64())
+            } else {
+                st.formatted
+            }
+            let lp: f32 = if i == 0u64 { 4.0 } else { 22.0 }
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { top: 0.0, right: 12.0, bottom: 0.0, left: lp } }) { mut v =>
+                v.text("lbl", st.label, lbl_st)
+                v.text("val", kpi_val, if st.is_accent { accent_val_st } else { val_st })
+            }
         }
     }
 }
 
-priv fn draw_summary_strip(tab: DatasetTabState, mut v: ui.View<Msg>, pal: viz.Palette) {
-    let kpi_lbl_st = v.style(ui.Style { color: .Some(ui_col(pal.text_faint)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
-    let kpi_val_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(16.0, ui.FACE_TABULAR_MONO) })
-    let kpi_sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(10.5, ui.FACE_REGULAR) })
-    let sep_st = v.style(ui.Style { bg: .Some(ui_col(pal.border).with_alpha(0.75)) })
-    let ins_text_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
-    let ins_btn_st = v.style(ui.Style {
+priv fn draw_insight_strip(tab: DatasetTabState, mut v: ui.View<Msg>, pal: viz.Palette, is_dark: bool, lx: f32, phase: f32) {
+    let strip_st = black_chrome_style(
+        mut v,
+        is_dark,
+        lx,
+        phase,
+        0.72,
+        12.0,
+        .Squircle,
+        ui.Insets.xy(16.0, 0.0),
+        false,
+        0.0,
+    )
+    let txt_st = v.style(ui.Style {
+        color: .Some(if is_dark { ui.Color.srgb(220u8, 223u8, 230u8, 1.0) } else { ui_col(pal.text_primary) }),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+    })
+    let undo_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui_col(pal.bg_elevated)),
+        hover_bg: .Some(ui_col(pal.accent_soft)),
         radius: 6.0,
-        pad: ui.Insets.xy(8.0, 3.0),
-        color: .Some(ui_col(pal.accent)),
+        pad: ui.Insets.xy(7.0, 3.0),
+        color: .Some(ui_col(pal.accent_bright)),
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
     })
+    let inspect_st = ruby_chrome_pill_style(
+        mut v,
+        is_dark,
+        lx,
+        phase,
+        0.96,
+        8.0,
+        .Squircle,
+        ui.Insets.xy(14.0, 6.0),
+        ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center),
+    )
 
-    let stats = tab.overview.stats
-    let headline = if !tab.overview.headline_insight.is_empty() {
+    let has_caption = !tab.lens_caption.is_empty()
+    let message = if has_caption {
+        tab.lens_caption
+    } else if !tab.overview.headline_insight.is_empty() {
         tab.overview.headline_insight
     } else if !tab.insights.is_empty() {
         tab.insights[0].detail
     } else {
-        ""
+        "Click any chart datum to filter, exclude, or inspect source rows."
     }
 
-    v.col("summary_strip", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-        if !stats.is_empty() {
-            v.row("kpi_row", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
-                let count = if stats.len() > 4u64 { 4u64 } else { stats.len() }
-                for i in 0..count {
-                    if i > 0u64 {
-                        v.rect("sep_${i}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 34.0 }, style: sep_st })
-                    }
-                    let st = stats[i]
-                    let kpi_val = if st.label == "Rows" {
-                        format_commas(st.value.to_u64())
-                    } else {
-                        st.formatted
-                    }
-                    let lp: f32 = if i == 0u64 { 4.0 } else { 20.0 }
-                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets { top: 0.0, right: 12.0, bottom: 0.0, left: lp } }) { mut v =>
-                        v.text("lbl", st.label, kpi_lbl_st)
-                        v.text("val", kpi_val, kpi_val_st)
-                        if !st.sublabel.is_empty() {
-                            v.text("sub", truncate_middle_safe(st.sublabel, 22u64), kpi_sub_st)
-                        }
-                    }
-                }
-            }
+    v.row("insight_strip", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 12.0, align: .Center, style: strip_st }) { mut v =>
+        v.system_symbol("spark_ic", "sparkle", 14.0, 12.5, 1u8, .Color { color: if is_dark { ui.Color.srgb(255u8, 59u8, 69u8, 1.0) } else { ui_col(pal.accent) } })
+        v.text("hl", message, txt_st)
+        if has_caption && !tab.past.is_empty() {
+            v.button_styled("ins_undo", "Undo ⌘Z", undo_st, .Undo)
         }
-
-        if !headline.is_empty() {
-            v.rect("ins_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
-            v.row("insight_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
-                v.system_symbol("ic", "sparkle", 14.0, 11.5, 1u8, .Color { color: ui_col(pal.accent) })
-                v.text("hl", headline, ins_text_st)
-                v.space()
-                if !tab.insights.is_empty() {
-                    v.button_styled("ins_go", "Inspect →", ins_btn_st, .InspectHeadlineInsight)
-                }
-            }
+        v.space()
+        if !tab.insights.is_empty() {
+            v.button_styled("ins_go", "Inspect →", inspect_st, .InspectHeadlineInsight)
         }
     }
 }
 
 // ============================================================================
-// 5. Floating Raycast-Style Natural Language Pill
+// 4. Bottom Natural Language Command Bar (Material 2: RedChromeEdgeCard)
 // ============================================================================
 
-priv fn draw_floating_prompt_layer(s: AppState, tab: DatasetTabState, mut v: ui.View<Msg>, pal: viz.Palette, show_followups: bool) {
+priv fn draw_command_bar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, lx: f32, phase: f32) {
     let lit = s.prompt_focused || s.ai_busy
-    let pill_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_elevated).with_alpha(if s.dark_mode { 0.84 } else { 0.92 })),
-        border_w: if lit { 1.35 } else { 1.0 },
-        border: .Some(if lit { ui_col(pal.accent) } else { ui_col(pal.border).with_alpha(0.95) }),
-        radius: 22.0,
-        corners: .Capsule,
-        pad: ui.Insets { left: 16.0, top: 6.0, right: 8.0, bottom: 6.0 },
-        overlay: true,
-        blocks_input: true,
-        frost: 0.88,
-        glass: .Pill,
-        glass_rim: if lit { .Some(rim_prompt_active()) } else { .None },
-        shadow_blur: if lit { 24.0 } else { 16.0 },
-        shadow_dy: 8.0,
-        shadow_alpha: if s.dark_mode { 0.42 } else { 0.14 },
-    })
+    let focus_intensity: f32 = if lit { 1.32 } else { 0.98 }
+    let bar_st = red_chrome_card_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        focus_intensity,
+        14.0,
+        ui.Insets { left: 18.0, top: 0.0, right: 12.0, bottom: 0.0 },
+        false,
+        0.0,
+    )
     let field_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
         border_w: 0.0,
         color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(13.5, ui.FACE_REGULAR),
-        pad: ui.Insets.xy(4.0, 4.0),
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(4.0, 6.0),
     })
-    let chip_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_elevated).with_alpha(if s.dark_mode { 0.72 } else { 0.90 })),
-        hover_bg: .Some(ui_col(pal.bg_selected)),
+    let keycap_st = v.style(ui.Style {
+        bg: .Some(if s.dark_mode { ui.Color.srgb(19u8, 20u8, 24u8, 0.98) } else { ui.Color.srgb(236u8, 238u8, 242u8, 0.98) }),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(28u8, 30u8, 36u8, 1.0) } else { ui.Color.srgb(224u8, 228u8, 234u8, 1.0) }),
         border_w: 1.0,
-        border: .Some(ui_col(pal.border).with_alpha(0.80)),
-        radius: 13.0,
-        corners: .Capsule,
-        pad: ui.Insets.xy(12.0, 5.0),
-        color: .Some(ui_col(pal.text_muted)),
-        hover_color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
-        overlay: true,
-        frost: 0.72,
+        border: .Some(if s.dark_mode { ui.Color.srgb(52u8, 56u8, 66u8, 0.85) } else { ui.Color.srgb(202u8, 206u8, 214u8, 0.90) }),
+        color: .Some(if s.dark_mode { ui.Color.srgb(200u8, 204u8, 214u8, 1.0) } else { ui_col(pal.text_muted) }),
+        radius: 7.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(9.0, 4.0),
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+        glass: .Surface,
+        glass_rim: .Some(rim_black_chrome(lx, phase, 0.78)),
     })
-    let chip_txt_st = v.style(ui.Style {
-        color: .Some(ui_col(pal.text_muted)),
-        hover_color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
-    })
-    let submit_st = v.style(ui.Style {
-        bg: .Some(if lit || !s.prompt_text.is_empty() { ui_col(pal.accent) } else { ui_col(pal.bg_selected) }),
-        hover_bg: .Some(ui_col(pal.accent_bright)),
-        radius: 14.0,
-        corners: .Capsule,
-        pad: ui.Insets.xy(12.0, 5.0),
-        color: .Some(if lit || !s.prompt_text.is_empty() { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { ui_col(pal.text_muted) }),
-        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center),
-    })
+    let submit_ruby_st = ruby_chrome_pill_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        1.05,
+        7.0,
+        .Squircle,
+        ui.Insets.xy(10.0, 4.0),
+        ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+    )
 
-    v.col("prompt_layer", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { top: 0.0, right: 24.0, bottom: 18.0, left: 24.0 }, gap: 8.0 }) { mut v =>
-        // 3 subtle compact .Hug follow-up suggestion chips above the pill (Chart view only)
-        if show_followups && !tab.follow_ups.is_empty() {
-            v.row("followups_row", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                let max_f = if tab.follow_ups.len() > 3u64 { 3u64 } else { tab.follow_ups.len() }
-                for i in 0..max_f {
-                    let text = tab.follow_ups[i]
-                    v.row("fup_${i}", ui.Box { w: .Hug, h: .Hug, align: .Center, style: chip_st }) { mut v =>
-                        v.text("lbl", text, chip_txt_st)
-                    }
-                    v.on_click(.RunFollowUp(text.clone()))
-                }
-            }
+    v.row("prompt_bar", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+        v.system_symbol(
+            "lens_ic",
+            if s.ai_busy { "sparkles" } else { "magnifyingglass" },
+            15.0,
+            14.0,
+            1u8,
+            .Color { color: if lit { ui_col(pal.accent_bright) } else { ui_col(pal.text_muted) } },
+        )
+        v.field(
+            "prompt_input",
+            "Ask to explore, filter, compare, or visualize...",
+            s.prompt_text,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st },
+            |move txt| Msg.PromptTextChanged(move txt),
+        )
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitPrompt)
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseModals)
+
+        if s.ai_busy {
+            v.button_styled("prompt_go", "…", submit_ruby_st, .Noop)
+        } else if !s.prompt_text.is_empty() {
+            v.button_styled("prompt_go", "↵", submit_ruby_st, .SubmitPrompt)
+        } else {
+            v.button_styled("prompt_go", "⌘K", keycap_st, .FocusPrompt)
         }
+    }
+    v.on_click(.FocusPrompt)
+}
 
-        // Persistent floating capsule prompt bar
-        v.row("prompt_pill", ui.Box { w: .Fill, max_w: 720.0, h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, style: pill_st }) { mut v =>
-            v.system_symbol(
-                "lens_ic",
-                if s.ai_busy { "sparkles" } else { "magnifyingglass" },
-                16.0,
-                13.5,
-                1u8,
-                .Color { color: if lit { ui_col(pal.accent) } else { ui_col(pal.text_faint) } },
-            )
-            v.field(
-                "prompt_input",
-                "Ask to change chart, filter, compare, or press / …",
-                s.prompt_text,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st },
-                |move txt| Msg.PromptTextChanged(move txt),
-            )
-            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SubmitPrompt)
-            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseModals)
+priv fn draw_followup_overlay(
+    tab: DatasetTabState,
+    mut v: ui.View<Msg>,
+    pal: viz.Palette,
+    is_dark: bool,
+    lx: f32,
+    phase: f32,
+    pad_x: f32,
+) {
+    let strip_st = modal_black_chrome_style(
+        mut v,
+        is_dark,
+        lx,
+        phase,
+        12.0,
+        .None,
+        ui.Insets.xy(10.0, 8.0),
+        8.0,
+        true,
+    )
+    let chip_st = v.style(ui.Style {
+        bg: .Some(if is_dark { ui.Color.srgb(20u8, 21u8, 26u8, 0.90) } else { ui.Color.srgb(236u8, 238u8, 244u8, 0.95) }),
+        hover_bg: .Some(ui_col(pal.accent_soft)),
+        border_w: 1.0,
+        border: .Some(if is_dark { ui.Color.srgb(44u8, 48u8, 56u8, 0.80) } else { ui_col(pal.border) }),
+        radius: 9.0,
+        corners: .Capsule,
+        pad: ui.Insets.xy(12.0, 5.0),
+        color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+    })
 
-            let btn_lbl = if s.ai_busy { "…" } else if !s.prompt_text.is_empty() { "↵" } else { "⌘K" }
-            v.button_box("prompt_go", btn_lbl, .Fixed { pt: 46.0 }, .Fixed { pt: 28.0 }, submit_st, if !s.prompt_text.is_empty() { Msg.SubmitPrompt } else { Msg.FocusPrompt })
+    v.col("followup_overlay", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .End,
+        align: .Start,
+        pad: ui.Insets { top: 0.0, right: pad_x, bottom: 80.0, left: pad_x },
+    }) { mut v =>
+        v.row("followup_strip", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: strip_st }) { mut v =>
+            let max_f = if tab.follow_ups.len() > 3u64 { 3u64 } else { tab.follow_ups.len() }
+            for i in 0..max_f {
+                let text = tab.follow_ups[i]
+                v.button_styled("fup_${i}", text, chip_st, .RunFollowUp(text.clone()))
+            }
         }
     }
 }
 
 // ============================================================================
-// 6. Virtualized 1M+ Row Table View (`ui.VList` + DuckDB Window Cache)
+// 5. Virtualized 1M+ Row Table View (`ObsidianChartPanel` + `ui.VList`)
 // ============================================================================
 
 priv fn draw_table_workspace(
     s: AppState,
+    tab: DatasetTabState,
     mut v: ui.View<Msg>,
     pal: viz.Palette,
-    theme: ui.tokens.Theme,
-    width: f32,
-    height: f32,
+    lx: f32,
+    phase: f32,
+    usable_w: f32,
+    avail_h: f32,
 ) {
-    let _ = theme
-    let .Some(tab) = s.active_tab() else { return }
     let tc = s.table_cache
     let meta = tab.meta
 
-    let pad_x: f32 = 20.0
-    let usable_w = if width > pad_x * 2.0 + 120.0 { width - pad_x * 2.0 } else { 320.0 }
     let visible_cols = if tc.columns.len() > 10u64 { 10u64 } else { tc.columns.len() }
     let col_w: f32 = if visible_cols > 0u64 {
-        let raw = (usable_w - 82.0) / visible_cols.to_f32()
-        if raw > 110.0 { raw } else { 110.0 }
+        let raw = (usable_w - 86.0) / visible_cols.to_f32()
+        if raw > 108.0 { raw } else { 108.0 }
     } else {
         140.0
     }
-    let header_h: f32 = 34.0
-    let list_h = if height > 180.0 { height - 156.0 } else { 200.0 }
+    let header_h: f32 = 38.0
+    let box_h = if avail_h - 68.0 > 240.0 { avail_h - 68.0 } else { 240.0 }
+    let list_h = if box_h > header_h + 20.0 { box_h - header_h - 2.0 } else { 180.0 }
     let shown = tc.vlist.shown()
 
-    let hdr_bg_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_surface)),
+    let panel_st = v.style(ui.Style {
+        bg: .Some(if s.dark_mode { ui.Color.srgb(9u8, 9u8, 11u8, 0.96) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.98) }),
         border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
-        radii: .Some(ui.CornerRadii.new(10.0, 10.0, 0.0, 0.0)),
-        pad: ui.Insets.xy(10.0, 0.0),
+        border: .Some(if s.dark_mode { ui.Color.srgb(56u8, 60u8, 68u8, 0.85) } else { ui.Color.srgb(206u8, 210u8, 218u8, 0.92) }),
+        radius: 16.0,
+        corners: .Squircle,
+        clip_children: true,
+        glass: .Surface,
+        glass_rim: .Some(rim_obsidian_panel(lx, phase, 0.90)),
+        shadow_blur: if s.dark_mode { 28.0 } else { 18.0 },
+        shadow_dy: 12.0,
+        shadow_alpha: if s.dark_mode { 0.55 } else { 0.10 },
     })
-    let row_even_st = v.style(ui.Style { bg: .Some(ui_col(pal.bg_base)), pad: ui.Insets.xy(10.0, 0.0) })
-    let row_odd_st = v.style(ui.Style { bg: .Some(ui_col(pal.bg_surface).with_alpha(0.65)), pad: ui.Insets.xy(10.0, 0.0) })
+    let hdr_bg_st = v.style(ui.Style {
+        bg: .Some(if s.dark_mode { ui.Color.srgb(15u8, 16u8, 20u8, 0.98) } else { ui.Color.srgb(242u8, 244u8, 247u8, 0.98) }),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
+    let hdr_line_st = v.style(ui.Style { bg: .Some(hairline_col(s.dark_mode)) })
+    let row_line_st = v.style(ui.Style {
+        bg: .Some(if s.dark_mode { ui.Color.srgb(19u8, 20u8, 24u8, 1.0) } else { ui.Color.srgb(232u8, 234u8, 239u8, 1.0) }), // #131418
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.03) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.03) }),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
     let idx_st = v.style(ui.Style { color: .Some(ui_col(pal.text_faint)), font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right) })
-    let cell_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
+    let cell_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     let cell_num_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Right) })
-    let hdr_col_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
-    let hdr_num_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Right) })
+    let hdr_col_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let hdr_num_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Right) })
     let hdr_type_st = v.style(ui.Style { color: .Some(ui_col(pal.text_faint)), font: ui.Font.sized(10.0, ui.FACE_MONO) })
+    let info_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
+    let flt_chip_st = black_chrome_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        0.72,
+        10.0,
+        .Capsule,
+        ui.Insets.xy(10.0, 3.0),
+        false,
+        0.0,
+    )
+
     let col_dtypes: Vec<str> = []
     let col_is_num: Vec<bool> = []
     let col_is_temp: Vec<bool> = []
@@ -788,75 +1109,65 @@ priv fn draw_table_workspace(
         col_is_num.push(is_numeric_duck_type(dt))
         col_is_temp.push(temp)
     }
-    let table_wrap_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_base)),
-        border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
-        radius: 10.0,
-        clip_children: true,
-    })
-    let info_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
-    let chip_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.accent_soft)),
-        border_w: 1.0,
-        border: .Some(ui_col(pal.accent).with_alpha(0.4)),
-        radius: 6.0,
-        pad: ui.Insets.xy(8.0, 2.0),
-        color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
-    })
 
-    v.stack("table_stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.col("table_shell", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { top: 14.0, right: pad_x, bottom: 76.0, left: pad_x } }) { mut v =>
-            // Compact table info strip
-            v.row("tbl_meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                let first_vis = if tc.total_rows == 0u64 { 0u64 } else { tc.vlist_base + shown.first + 1u64 }
-                let end_vis = if tc.vlist_base + shown.end > tc.total_rows { tc.total_rows } else { tc.vlist_base + shown.end }
-                v.text("range", "Rows ${format_commas(first_vis)}–${format_commas(end_vis)} of ${format_commas(tc.total_rows)}", info_st)
-                if !tab.active_filters.is_empty() {
-                    v.button_styled("tbl_flts", "${tab.active_filters.len()} filter${if tab.active_filters.len() == 1u64 { "" } else { "s" }} ×", chip_st, .ClearFilters)
+    v.col("table_shell", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 12.0,
+        pad: ui.Insets { top: 20.0, right: 0.0, bottom: 16.0, left: 0.0 },
+    }) { mut v =>
+        v.row("tbl_meta", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            let first_vis = if tc.total_rows == 0u64 { 0u64 } else { tc.vlist_base + shown.first + 1u64 }
+            let end_vis = if tc.vlist_base + shown.end > tc.total_rows { tc.total_rows } else { tc.vlist_base + shown.end }
+            v.text("range", "Rows ${format_commas(first_vis)}–${format_commas(end_vis)} of ${format_commas(tc.total_rows)}", info_st)
+            if !tab.active_filters.is_empty() {
+                v.row("tbl_flts", ui.Box { w: .Hug, h: .Hug, align: .Center, style: flt_chip_st }) { mut v =>
+                    v.text("tf", "${tab.active_filters.len()} filter${if tab.active_filters.len() == 1u64 { "" } else { "s" }} ×", v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) }))
                 }
-                v.space()
-                if s.table_busy {
-                    v.text("ld", "Loading window…", info_st)
+                v.on_click(.ClearFilters)
+            }
+            v.space()
+            if s.table_busy {
+                v.text("ld", "Loading window…", info_st)
+            }
+        }
+
+        // Framed inside Material 1 (`ObsidianChartPanel`, radius: 16pt)
+        v.col("table_box", ui.Box { w: .Fill, h: .Fixed { pt: box_h }, style: panel_st }) { mut v =>
+            v.row("tbl_hdr", ui.Box { w: .Fill, h: .Fixed { pt: header_h }, align: .Center, style: hdr_bg_st }) { mut v =>
+                v.text_box("idx_h", "#", .Fixed { pt: 46.0 }, .Hug, idx_st)
+                v.spacer("idx_sp", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+                for c in 0..visible_cols {
+                    let key = tc.columns[c]
+                    let is_sorted = tab.sort_col == key
+                    let arrow = if is_sorted { if tab.sort_desc { " ↓" } else { " ↑" } } else { "" }
+                    let dtype = col_type_short(col_dtypes[c])
+                    let is_num = col_is_num[c]
+                    v.row_ix(c, ui.Box {
+                        w: .Fixed { pt: col_w },
+                        h: .Fill,
+                        gap: 4.0,
+                        align: .Center,
+                        justify: if is_num { .End } else { .Start },
+                        pad: ui.Insets.xy(8.0, 0.0),
+                    }) { mut v =>
+                        v.text("nm", "${truncate_middle_safe(key, 15u64)}${arrow}", if is_num { hdr_num_st } else { hdr_col_st })
+                        v.text("tp", dtype, hdr_type_st)
+                    }
+                    v.on_click(.TableSortBy(key.clone()))
                 }
             }
+            v.rect("hdr_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: hdr_line_st })
 
-            // Table frame: Sticky header + Virtualized `ui.VList`
-            v.col("table_box", ui.Box { w: .Fill, h: .Fixed { pt: list_h + header_h }, style: table_wrap_st }) { mut v =>
-                // Sticky Header Row (click any column to sort)
-                v.row("tbl_hdr", ui.Box { w: .Fill, h: .Fixed { pt: header_h }, align: .Center, style: hdr_bg_st }) { mut v =>
-                    v.text_box("idx_h", "#", .Fixed { pt: 46.0 }, .Hug, idx_st)
-                    v.spacer("idx_sp", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
-                    for c in 0..visible_cols {
-                        let key = tc.columns[c]
-                        let is_sorted = tab.sort_col == key
-                        let arrow = if is_sorted { if tab.sort_desc { " ↓" } else { " ↑" } } else { "" }
-                        let dtype = col_type_short(col_dtypes[c])
-                        let is_num = col_is_num[c]
-                        v.row_ix(c, ui.Box {
-                            w: .Fixed { pt: col_w },
-                            h: .Fill,
-                            gap: 4.0,
-                            align: .Center,
-                            justify: if is_num { .End } else { .Start },
-                            pad: ui.Insets.xy(8.0, 0.0),
-                        }) { mut v =>
-                            v.text("nm", "${truncate_middle_safe(key, 15u64)}${arrow}", if is_num { hdr_num_st } else { hdr_col_st })
-                            v.text("tp", dtype, hdr_type_st)
-                        }
-                        v.on_click(.TableSortBy(key.clone()))
-                    }
-                }
-
-                // O(log N) Virtualized Body (`v.list` backed by `tc.vlist` + DuckDB window cache)
-                v.col("tbl_list_wrap", ui.Box { w: .Fill, h: .Fixed { pt: list_h } }) { mut v =>
-                    v.list("tbl_vlist", ui.Box { w: .Fill, h: .Fill }, shown) { mut v =>
-                        let end_i = if shown.end > tc.vlist_rows { tc.vlist_rows } else { shown.end }
-                        for r in shown.first..end_i {
-                            let abs_row = tc.vlist_base + r
-                            let row_st = if abs_row % 2u64 == 0u64 { row_even_st } else { row_odd_st }
-                            v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: TABLE_ROW_HEIGHT }, align: .Center, style: row_st }) { mut v =>
+            let snapped_list_h = (list_h / TABLE_ROW_HEIGHT).to_u64().to_f32() * TABLE_ROW_HEIGHT
+            let eff_list_h = if snapped_list_h >= TABLE_ROW_HEIGHT { snapped_list_h } else { list_h }
+            v.col("tbl_list_wrap", ui.Box { w: .Fill, h: .Fixed { pt: eff_list_h } }) { mut v =>
+                v.list("tbl_vlist", ui.Box { w: .Fill, h: .Fill }, shown) { mut v =>
+                    let end_i = if shown.end > tc.vlist_rows { tc.vlist_rows } else { shown.end }
+                    for r in shown.first..end_i {
+                        let abs_row = tc.vlist_base + r
+                        v.col_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: TABLE_ROW_HEIGHT } }) { mut v =>
+                            v.row("r_inner", ui.Box { w: .Fill, h: .Fixed { pt: TABLE_ROW_HEIGHT - 1.0 }, align: .Center, style: row_st }) { mut v =>
                                 v.text_box("ri", format_commas(abs_row + 1u64), .Fixed { pt: 46.0 }, .Hug, idx_st)
                                 v.spacer("ri_sp", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
                                 if tc.row_at(abs_row) is .Some(cells) {
@@ -876,37 +1187,110 @@ priv fn draw_table_workspace(
                                     v.text("loading_r", "…", idx_st)
                                 }
                             }
+                            v.rect("r_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: row_line_st })
                         }
                     }
                 }
-                v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
-                    match ev.kind {
-                        .Wheel { dy, .. } => .Send(.TableScrollBy { dy })
-                        _ => .Pass
-                    }
-                })
             }
-        }
-
-        // Dedicated bottom prompt pill (no follow-up chips covering table rows)
-        if !s.drilldown_open && !s.settings_open && !s.onboarding_open {
-            draw_floating_prompt_layer(s, tab, mut v, pal, false)
+            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                match ev.kind {
+                    .Wheel { dy, .. } => .Send(.TableScrollBy { dy })
+                    _ => .Pass
+                }
+            })
         }
     }
 }
 
 // ============================================================================
-// 7. Frosted Direct Manipulation & Point-Action Popovers
+// 6. Empty State Drop Canvas (Material 2: RedChromeEdgeCard)
+// ============================================================================
+
+priv fn draw_empty_canvas(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    pal: viz.Palette,
+    theme: ui.tokens.Theme,
+    lx: f32,
+    phase: f32,
+) {
+    let dragging = s.is_dragging_file
+    let card_st = red_chrome_card_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        if dragging { 1.45 } else { 1.02 },
+        20.0,
+        ui.Insets.xy(52.0, 56.0),
+        false,
+        0.0,
+    )
+    let h_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.aligned(25.0, ui.FACE_LIGHT, .Center),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_muted)),
+        font: ui.Font.aligned(13.5, ui.FACE_REGULAR, .Center),
+    })
+    let primary_btn = ruby_chrome_pill_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        1.05,
+        9.0,
+        .Squircle,
+        ui.Insets.xy(18.0, 9.0),
+        ui.Font.sized(13.0, ui.FACE_MEDIUM),
+    )
+    let ghost_btn = v.style(ui.Style {
+        bg: .Some(if s.dark_mode { ui.Color.srgb(14u8, 15u8, 19u8, 0.98) } else { ui.Color.srgb(240u8, 242u8, 246u8, 0.98) }),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(22u8, 23u8, 28u8, 1.0) } else { ui.Color.srgb(228u8, 231u8, 237u8, 1.0) }),
+        border_w: 1.0,
+        border: .Some(if s.dark_mode { ui.Color.srgb(52u8, 56u8, 66u8, 0.85) } else { ui_col(pal.border) }),
+        color: .Some(ui_col(pal.text_primary)),
+        radius: 9.0,
+        corners: .Squircle,
+        pad: ui.Insets.xy(18.0, 9.0),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+        glass: .Surface,
+        glass_rim: .Some(rim_black_chrome(lx, phase, 0.82)),
+    })
+
+    v.col("empty_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(32.0) }) { mut v =>
+        v.col("drop_zone", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 16.0, align: .Center, style: card_st }) { mut v =>
+            if s.import_busy {
+                ui.kit.skeleton(mut v, "load_sk", .Fixed { pt: 48.0 }, .Fixed { pt: 48.0 }, 12.0, theme)
+                v.text("drop_h", "Opening dataset…", h_st)
+                v.text("drop_sub", "Profiling columns and building overview in DuckDB", sub_st)
+            } else {
+                draw_tracer_logo(mut v, 46.0, s.dark_mode)
+                v.text("drop_h", if dragging { "Release to explore" } else { "Drop any dataset to explore" }, h_st)
+                v.text("drop_sub", "CSV, TSV, Excel, JSON, or Parquet", sub_st)
+                v.spacer("btn_gap", .Fixed { pt: 0.0 }, .Fixed { pt: 6.0 })
+                v.row("empty_btns", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    v.button_styled("open_btn", "Open File  ⌘O", primary_btn, .OpenFileDialog)
+                    v.button_styled("sample_btn", "Try Gapminder Sample", ghost_btn, .OpenSampleGapminder)
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. Frosted Smoked-Glass Popovers (Unified `⋯` Controls, Export & Point Actions)
 // ============================================================================
 
 priv fn draw_active_popover(
     s: AppState,
     mut v: ui.View<Msg>,
     pal: viz.Palette,
-    theme: ui.tokens.Theme,
+    lx: f32,
+    phase: f32,
     vp: ui.Size,
 ) {
-    let _ = theme
     let .Some(tab) = s.active_tab() else { return }
     let meta = tab.meta
     let q = tab.current_query
@@ -916,57 +1300,76 @@ priv fn draw_active_popover(
         overlay: true,
         blocks_input: true,
     })
-    let panel_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_elevated).with_alpha(if s.dark_mode { 0.90 } else { 0.96 })),
-        border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
-        radius: 12.0,
-        pad: ui.Insets.all(6.0),
-        overlay: true,
-        blocks_input: true,
-        frost: 0.88,
-        glass: .Surface,
-        glass_rim: .Some(rim_modal_accent()),
-        shadow_blur: 20.0,
-        shadow_dy: 10.0,
-        shadow_alpha: if s.dark_mode { 0.45 } else { 0.16 },
-    })
+    let panel_st = modal_black_chrome_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        14.0,
+        .None,
+        ui.Insets.all(10.0),
+        12.0,
+        true,
+    )
     let item_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui_col(pal.bg_selected)),
-        radius: 7.0,
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.06) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.05) }),
+        radius: 8.0,
         pad: ui.Insets.xy(10.0, 6.0),
         color: .Some(ui_col(pal.text_primary)),
         font: ui.Font.sized(12.5, ui.FACE_REGULAR),
     })
     let item_sel_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.accent_soft)),
-        radius: 7.0,
+        bg: .Some(if s.dark_mode { ui.Color.srgb(42u8, 11u8, 15u8, 0.96) } else { ui.Color.srgb(249u8, 232u8, 235u8, 0.98) }),
+        border_w: 1.0,
+        border: .Some(if s.dark_mode { ui.Color.srgb(208u8, 46u8, 56u8, 0.72) } else { ui.Color.srgb(212u8, 25u8, 38u8, 0.55) }),
+        radius: 8.0,
         pad: ui.Insets.xy(10.0, 6.0),
-        color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(if s.dark_mode { ui.Color.srgb(255u8, 214u8, 214u8, 1.0) } else { ui_col(pal.accent) }),
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+    })
+    let chip_btn_st = v.style(ui.Style {
+        bg: .Some(if s.dark_mode { ui.Color.srgb(17u8, 18u8, 22u8, 0.92) } else { ui.Color.srgb(240u8, 242u8, 246u8, 0.95) }),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(28u8, 30u8, 36u8, 1.0) } else { ui.Color.srgb(228u8, 231u8, 237u8, 1.0) }),
+        radius: 7.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        color: .Some(ui_col(pal.text_muted)),
+        hover_color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center),
+    })
+    let chip_sel_st = v.style(ui.Style {
+        bg: .Some(if s.dark_mode { ui.Color.srgb(42u8, 11u8, 15u8, 0.96) } else { ui.Color.srgb(208u8, 24u8, 38u8, 0.96) }),
+        border_w: 1.0,
+        border: .Some(if s.dark_mode { ui.Color.srgb(224u8, 52u8, 60u8, 0.85) } else { ui.Color.srgb(235u8, 72u8, 82u8, 0.85) }),
+        radius: 7.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        color: .Some(ui.Color.srgb(255u8, 242u8, 242u8, 1.0)),
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
     })
     let hdr_st = v.style(ui.Style {
         color: .Some(ui_col(pal.text_faint)),
         font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
-        pad: ui.Insets.xy(10.0, 4.0),
+        pad: ui.Insets.xy(6.0, 3.0),
     })
+    let div_st = v.style(ui.Style { bg: .Some(hairline_col(s.dark_mode)) })
 
-    let base_x: f32 = if s.sidebar_open { SIDEBAR_W + 32.0 } else { 32.0 }
+    let base_x: f32 = if s.sidebar_open { SIDEBAR_W + 36.0 } else { 36.0 }
     let (px, py, pw): (f32, f32, f32) = match s.active_popover {
-        .Export => (vp.w - 220.0, TITLEBAR_H + 6.0, 196.0)
+        .Export => (vp.w - 226.0, TITLEBAR_H + 8.0, 200.0)
+        .More => (vp.w - 364.0, TITLEBAR_H + 8.0, 336.0)
         .PointAction => (
-            clamp_f32(base_x + s.point_anchor_x + 12.0, 16.0, vp.w - 246.0),
-            clamp_f32(TITLEBAR_H + 96.0 + s.point_anchor_y, 64.0, vp.h - 220.0),
-            224.0,
+            clamp_f32(base_x + s.point_anchor_x + 12.0, 16.0, vp.w - 250.0),
+            clamp_f32(TITLEBAR_H + 150.0 + s.point_anchor_y, 72.0, vp.h - 230.0),
+            228.0,
         )
-        .ChartType => (base_x, TITLEBAR_H + 92.0, 180.0)
-        .YAxis | .Aggregation => (base_x + 62.0, TITLEBAR_H + 92.0, 236.0)
-        .XAxis => (base_x + 178.0, TITLEBAR_H + 92.0, 220.0)
-        .Compare => (base_x + 266.0, TITLEBAR_H + 92.0, 210.0)
-        .More | .Sort | .Limit => (base_x + 344.0, TITLEBAR_H + 92.0, 188.0)
-        .None => (base_x, TITLEBAR_H + 92.0, 180.0)
+        .ChartType => (base_x, TITLEBAR_H + 74.0, 188.0)
+        .YAxis | .Aggregation => (base_x + 48.0, TITLEBAR_H + 74.0, 246.0)
+        .XAxis => (base_x + 160.0, TITLEBAR_H + 74.0, 224.0)
+        .Compare => (base_x + 240.0, TITLEBAR_H + 74.0, 214.0)
+        .Sort | .Limit => (vp.w - 240.0, TITLEBAR_H + 8.0, 198.0)
+        .None => (base_x, TITLEBAR_H + 74.0, 188.0)
     }
+    let pop_max_h: f32 = if s.active_popover == .More { 560.0 } else { 360.0 }
 
     v.stack("popover_scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
         v.rect("pop_back", ui.Box { w: .Fill, h: .Fill })
@@ -974,11 +1377,78 @@ priv fn draw_active_popover(
         v.decorative()
 
         v.col("pop_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: py, left: px, right: 0.0, bottom: 0.0 } }) { mut v =>
-            v.col("pop_panel", ui.Box { w: .Fixed { pt: pw }, h: .Hug, max_h: 340.0, gap: 2.0, style: panel_st }) { mut v =>
+            v.col("pop_panel", ui.Box { w: .Fixed { pt: pw }, h: .Hug, max_h: pop_max_h, gap: 4.0, style: panel_st }) { mut v =>
                 match s.active_popover {
+                    .More => {
+                        v.scroll("more_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 530.0, gap: 6.0 }) { mut v =>
+                            v.text("ph_ct", "Chart type", hdr_st)
+                            v.row("ct_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                for ct in [engine.ChartType.Line, .Bar, .Area, .Pie, .Scatter] {
+                                    v.button_box("ct_${chart_type_short(ct)}", chart_type_short(ct), .Fill, .Hug, if q.chart_type == ct { chip_sel_st } else { chip_btn_st }, .SetChartType(ct))
+                                }
+                            }
+
+                            v.rect("m_div1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            v.text("ph_ag", "Aggregation", hdr_st)
+                            v.row("ag_row1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                for ag in [engine.Aggregation.Sum, .Mean, .Median] {
+                                    v.button_box("ag_${agg_short_label(ag)}", agg_short_label(ag), .Fill, .Hug, if q.aggregation == ag { chip_sel_st } else { chip_btn_st }, .SetAggregation(ag))
+                                }
+                            }
+                            v.row("ag_row2", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                for ag in [engine.Aggregation.Count, .Min, .Max] {
+                                    v.button_box("ag_${agg_short_label(ag)}", agg_short_label(ag), .Fill, .Hug, if q.aggregation == ag { chip_sel_st } else { chip_btn_st }, .SetAggregation(ag))
+                                }
+                            }
+
+                            v.rect("m_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            v.text("ph_y", "Measure (Y)", hdr_st)
+                            v.button_box("y_cnt", "Row count", .Fill, .Hug, if q.y_axis_keys.is_empty() { item_sel_st } else { item_st }, .SetYAxis("__row_count__"))
+                            for i in 0..meta.columns.len() {
+                                let c = meta.columns[i]
+                                if !c.can_measure { continue }
+                                let sel = !q.y_axis_keys.is_empty() && q.y_axis_keys[0] == c.key
+                                v.button_box("y_${i}", "${c.display_name}  (${col_type_short(c.duck_type)})", .Fill, .Hug, if sel { item_sel_st } else { item_st }, .SetYAxis(c.key.clone()))
+                            }
+
+                            v.rect("m_div3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            v.text("ph_x", "Group by (X)", hdr_st)
+                            v.button_box("x_none", "Overall (none)", .Fill, .Hug, if q.x_axis_key.is_empty() { item_sel_st } else { item_st }, .SetXAxis(""))
+                            for i in 0..meta.columns.len() {
+                                let c = meta.columns[i]
+                                if !c.can_group { continue }
+                                v.button_box("x_${i}", "${c.display_name}  (${col_type_short(c.duck_type)})", .Fill, .Hug, if q.x_axis_key == c.key { item_sel_st } else { item_st }, .SetXAxis(c.key.clone()))
+                            }
+
+                            v.rect("m_div4", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            v.text("ph_cmp", "Compare by", hdr_st)
+                            v.button_box("c_none", "None (single series)", .Fill, .Hug, if q.compare_by.is_empty() { item_sel_st } else { item_st }, .SetCompareBy(""))
+                            for i in 0..meta.columns.len() {
+                                let c = meta.columns[i]
+                                if c.role != .Categorical || c.key == q.x_axis_key { continue }
+                                v.button_box("c_${i}", c.display_name, .Fill, .Hug, if q.compare_by == c.key { item_sel_st } else { item_st }, .SetCompareBy(c.key.clone()))
+                            }
+
+                            v.rect("m_div5", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            v.text("ph_sl", "Sort & Top-N limit", hdr_st)
+                            v.row("sort_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                v.button_box("sb_v", "Value", .Fill, .Hug, if q.sort_by == .Value { chip_sel_st } else { chip_btn_st }, .SetSortBy(.Value))
+                                v.button_box("sb_l", "Label", .Fill, .Hug, if q.sort_by == .Label { chip_sel_st } else { chip_btn_st }, .SetSortBy(.Label))
+                            }
+                            v.row("lim_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                for lim in [10u64, 20u64, 50u64] {
+                                    v.button_box("lm_${lim}", "Top ${lim}", .Fill, .Hug, if q.limit == lim { chip_sel_st } else { chip_btn_st }, .SetLimit(lim))
+                                }
+                            }
+
+                            v.rect("m_div6", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                            v.button_box("m_sample", "Open Sample (Gapminder)", .Fill, .Hug, item_st, .OpenSampleGapminder)
+                            v.button_box("m_sidebar", if s.sidebar_open { "Hide Sidebar  ⌘\\" } else { "Show Sidebar  ⌘\\" }, .Fill, .Hug, item_st, .ToggleSidebar)
+                        }
+                    }
                     .ChartType => {
                         v.text("ph", "Chart type", hdr_st)
-                        for ct in [engine.ChartType.Bar, .Line, .Area, .Pie, .Scatter] {
+                        for ct in [engine.ChartType.Line, .Bar, .Area, .Pie, .Scatter] {
                             v.button_box("ct_${chart_type_short(ct)}", chart_type_short(ct), .Fill, .Hug, if q.chart_type == ct { item_sel_st } else { item_st }, .SetChartType(ct))
                         }
                     }
@@ -1000,7 +1470,7 @@ priv fn draw_active_popover(
                         }
                     }
                     .XAxis => {
-                        v.text("ph", "X axis (group by)", hdr_st)
+                        v.text("ph", "Group by (X)", hdr_st)
                         v.scroll("xs", ui.Box { w: .Fill, h: .Hug, max_h: 260.0, gap: 2.0 }) { mut v =>
                             v.button_box("x_none", "Overall (none)", .Fill, .Hug, if q.x_axis_key.is_empty() { item_sel_st } else { item_st }, .SetXAxis(""))
                             for i in 0..meta.columns.len() {
@@ -1010,29 +1480,19 @@ priv fn draw_active_popover(
                             }
                         }
                     }
-                    .More => {
-                        v.text("ph_sort", "Sort", hdr_st)
-                        v.button_box("sb_v", "By value", .Fill, .Hug, if q.sort_by == .Value { item_sel_st } else { item_st }, .SetSortBy(.Value))
-                        v.button_box("sb_l", "By label", .Fill, .Hug, if q.sort_by == .Label { item_sel_st } else { item_st }, .SetSortBy(.Label))
-                        v.rect("more_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(ui_col(pal.border).with_alpha(0.75)) }) })
-                        v.text("ph_lim", "Limit", hdr_st)
-                        for lim in [10u64, 20u64, 50u64] {
-                            v.button_box("lm_${lim}", "Top ${lim}", .Fill, .Hug, if q.limit == lim { item_sel_st } else { item_st }, .SetLimit(lim))
-                        }
-                    }
                     .YAxis => {
                         v.text("ph_ag", "Aggregation", hdr_st)
-                        v.row("ag_row1", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.row("ag_row1", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                             for ag in [engine.Aggregation.Sum, .Mean, .Median] {
-                                v.button_box("ag_${agg_short_label(ag)}", agg_short_label(ag), .Fill, .Hug, if q.aggregation == ag { item_sel_st } else { item_st }, .SetAggregation(ag))
+                                v.button_box("ag_${agg_short_label(ag)}", agg_short_label(ag), .Fill, .Hug, if q.aggregation == ag { chip_sel_st } else { chip_btn_st }, .SetAggregation(ag))
                             }
                         }
-                        v.row("ag_row2", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.row("ag_row2", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                             for ag in [engine.Aggregation.Count, .Min, .Max] {
-                                v.button_box("ag_${agg_short_label(ag)}", agg_short_label(ag), .Fill, .Hug, if q.aggregation == ag { item_sel_st } else { item_st }, .SetAggregation(ag))
+                                v.button_box("ag_${agg_short_label(ag)}", agg_short_label(ag), .Fill, .Hug, if q.aggregation == ag { chip_sel_st } else { chip_btn_st }, .SetAggregation(ag))
                             }
                         }
-                        v.rect("y_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(ui_col(pal.border).with_alpha(0.75)) }) })
+                        v.rect("y_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
                         v.text("ph", "Measure (Y axis)", hdr_st)
                         v.scroll("ys", ui.Box { w: .Fill, h: .Hug, max_h: 200.0, gap: 2.0 }) { mut v =>
                             v.button_box("y_cnt", "Row count", .Fill, .Hug, if q.y_axis_keys.is_empty() { item_sel_st } else { item_st }, .SetYAxis("__row_count__"))
@@ -1086,7 +1546,7 @@ priv fn draw_active_popover(
 }
 
 // ============================================================================
-// 8. Drilldown Bottom Source-Rows Drawer
+// 8. Frosted Drilldown Bottom Source-Rows Drawer
 // ============================================================================
 
 priv fn draw_drilldown_drawer(
@@ -1094,43 +1554,43 @@ priv fn draw_drilldown_drawer(
     mut v: ui.View<Msg>,
     pal: viz.Palette,
     theme: ui.tokens.Theme,
+    lx: f32,
+    phase: f32,
     vp: ui.Size,
 ) {
-    let _ = theme
     let drawer_h = if vp.h * 0.48 > 320.0 { 320.0 } else { vp.h * 0.48 }
     let scrim_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if s.dark_mode { 0.64 } else { 0.28 })),
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if s.dark_mode { 0.68 } else { 0.28 })),
         overlay: true,
         blocks_input: true,
     })
-    let sheet_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_surface).with_alpha(if s.dark_mode { 0.96 } else { 0.99 })),
-        border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
-        radii: .Some(ui.CornerRadii.new(16.0, 16.0, 0.0, 0.0)),
-        pad: ui.Insets.xy(24.0, 16.0),
-        overlay: true,
-        blocks_input: true,
-        frost: 0.90,
-        glass: .Surface,
-        glass_rim: .Some(rim_modal_accent()),
-        shadow_blur: 24.0,
-        shadow_dy: -6.0,
-        shadow_alpha: if s.dark_mode { 0.48 } else { 0.14 },
-    })
-    let title_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD) })
-    let sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_faint)), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
-    let head_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
-    let cell_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
-    let close_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_elevated)),
-        hover_bg: .Some(ui_col(pal.bg_selected)),
-        radius: 6.0,
-        pad: ui.Insets.xy(10.0, 4.0),
-        color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-    })
-    let line_st = v.style(ui.Style { bg: .Some(ui_col(pal.border).with_alpha(0.65)) })
+    let sheet_st = modal_black_chrome_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        16.0,
+        .Some(ui.CornerRadii.new(16.0, 16.0, 0.0, 0.0)),
+        ui.Insets.xy(24.0, 18.0),
+        -6.0,
+        true,
+    )
+    let title_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
+    let sub_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
+    let head_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+    let cell_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let close_st = ruby_chrome_pill_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        0.95,
+        8.0,
+        .Squircle,
+        ui.Insets.xy(12.0, 5.0),
+        ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    )
+    let line_st = v.style(ui.Style { bg: .Some(hairline_col(s.dark_mode)) })
 
     v.col("drill_scrim", ui.Box { w: .Fill, h: .Fill, justify: .End, style: scrim_st }) { mut v =>
         v.col("drill_sheet", ui.Box { w: .Fill, h: .Fixed { pt: drawer_h }, gap: 10.0, style: sheet_st }) { mut v =>
@@ -1149,7 +1609,7 @@ priv fn draw_drilldown_drawer(
             } else if s.drilldown_page is .Some(pg) {
                 let cols = if pg.columns.len() > 8u64 { 8u64 } else { pg.columns.len() }
                 let rows = if pg.rows.len() > 60u64 { 60u64 } else { pg.rows.len() }
-                let head_num_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Right) })
+                let head_num_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Right) })
                 let cell_num_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.aligned(11.5, ui.FACE_TABULAR_MONO, .Right) })
                 let dd_dtypes: Vec<str> = []
                 let dd_is_num: Vec<bool> = []
@@ -1172,7 +1632,7 @@ priv fn draw_drilldown_drawer(
                     dd_is_num.push(is_numeric_duck_type(dt))
                     dd_is_temp.push(temp)
                 }
-                v.row("dd_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.row("dd_hdr", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
                     for c in 0..cols {
                         let is_num = dd_is_num[c]
                         v.col_ix(c, ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -1180,22 +1640,25 @@ priv fn draw_drilldown_drawer(
                         }
                     }
                 }
-                v.scroll("dd_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                v.scroll("dd_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
                     for r in 0..rows {
                         let row = pg.rows[r]
-                        v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
-                            for c in 0..cols {
-                                let raw_val = if c < row.len() { row[c] } else { "" }
-                                let is_num = dd_is_num[c]
-                                let val = if is_num {
-                                    format_table_cell(raw_val, dd_dtypes[c], dd_is_temp[c])
-                                } else {
-                                    raw_val
-                                }
-                                v.col_ix(c, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                                    v.text_box("v", truncate_middle_safe(val, 16u64), .Fill, .Hug, if is_num { cell_num_st } else { cell_st })
+                        v.col_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 } }) { mut v =>
+                            v.row("dr", ui.Box { w: .Fill, h: .Fixed { pt: 25.0 }, gap: 16.0, align: .Center }) { mut v =>
+                                for c in 0..cols {
+                                    let raw_val = if c < row.len() { row[c] } else { "" }
+                                    let is_num = dd_is_num[c]
+                                    let val = if is_num {
+                                        format_table_cell(raw_val, dd_dtypes[c], dd_is_temp[c])
+                                    } else {
+                                        raw_val
+                                    }
+                                    v.col_ix(c, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                        v.text_box("v", truncate_middle_safe(val, 16u64), .Fill, .Hug, if is_num { cell_num_st } else { cell_st })
+                                    }
                                 }
                             }
+                            v.rect("dl", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(if s.dark_mode { ui.Color.srgb(19u8, 20u8, 24u8, 1.0) } else { ui.Color.srgb(232u8, 234u8, 239u8, 1.0) }) }) })
                         }
                     }
                 }
@@ -1205,64 +1668,64 @@ priv fn draw_drilldown_drawer(
 }
 
 // ============================================================================
-// 9. First-Run BYOK Onboarding Modal
+// 9. First-Run BYOK Onboarding Modal (Frosted Material 2: RedChromeEdgeCard)
 // ============================================================================
 
-priv fn draw_onboarding_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
-    let _ = theme
+priv fn draw_onboarding_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, lx: f32, phase: f32) {
     let scrim_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if s.dark_mode { 0.78 } else { 0.36 })),
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if s.dark_mode { 0.80 } else { 0.36 })),
         overlay: true,
         blocks_input: true,
     })
-    let modal_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_surface).with_alpha(if s.dark_mode { 0.96 } else { 0.99 })),
-        border_w: 1.2,
-        border: .Some(ui_col(pal.accent).with_alpha(0.55)),
-        radius: 16.0,
-        corners: .Squircle,
-        pad: ui.Insets.all(28.0),
-        overlay: true,
-        blocks_input: true,
-        frost: 0.90,
-        glass: .Surface,
-        glass_rim: .Some(rim_modal_accent()),
-        shadow_blur: 28.0,
-        shadow_dy: 12.0,
-        shadow_alpha: if s.dark_mode { 0.55 } else { 0.18 },
-    })
-    let title_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let modal_st = red_chrome_card_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        1.10,
+        16.0,
+        ui.Insets.all(28.0),
+        true,
+        0.90,
+    )
+    let title_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(22.0, ui.FACE_LIGHT) })
     let body_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     let field_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_base)),
+        bg: .Some(if s.dark_mode { ui.Color.srgb(6u8, 6u8, 8u8, 0.98) } else { ui.Color.srgb(248u8, 249u8, 251u8, 0.98) }),
         border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
+        border: .Some(if s.dark_mode { ui.Color.srgb(42u8, 44u8, 52u8, 1.0) } else { ui_col(pal.border) }),
         radius: 8.0,
         pad: ui.Insets.xy(12.0, 8.0),
         color: .Some(ui_col(pal.text_primary)),
         font: ui.Font.sized(13.0, ui.FACE_MONO),
     })
-    let primary_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.accent)),
-        hover_bg: .Some(ui_col(pal.accent_bright)),
-        radius: 8.0,
-        pad: ui.Insets.xy(14.0, 9.0),
-        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
-        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
-    })
+    let primary_st = ruby_chrome_pill_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        1.05,
+        9.0,
+        .Squircle,
+        ui.Insets.xy(14.0, 9.0),
+        ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+    )
     let secondary_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_elevated)),
-        hover_bg: .Some(ui_col(pal.bg_selected)),
+        bg: .Some(if s.dark_mode { ui.Color.srgb(15u8, 16u8, 20u8, 0.98) } else { ui.Color.srgb(238u8, 240u8, 245u8, 0.98) }),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(24u8, 26u8, 32u8, 1.0) } else { ui.Color.srgb(226u8, 229u8, 236u8, 1.0) }),
         border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
-        radius: 8.0,
+        border: .Some(if s.dark_mode { ui.Color.srgb(52u8, 56u8, 66u8, 0.85) } else { ui_col(pal.border) }),
+        radius: 9.0,
+        corners: .Squircle,
         pad: ui.Insets.xy(14.0, 9.0),
         color: .Some(ui_col(pal.text_primary)),
         font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center),
+        glass: .Surface,
+        glass_rim: .Some(rim_black_chrome(lx, phase, 0.82)),
     })
 
     v.col("onboard_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
-        v.col("onboard_modal", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 14.0, style: modal_st }) { mut v =>
+        v.col("onboard_modal", ui.Box { w: .Fixed { pt: 448.0 }, h: .Hug, gap: 16.0, style: modal_st }) { mut v =>
             v.row("ob_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                 draw_tracer_logo(mut v, 28.0, s.dark_mode)
                 v.text("ob_title", "Welcome to Tracer", title_st)
@@ -1272,79 +1735,80 @@ priv fn draw_onboarding_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette
                 "ob_key_field",
                 "AIza...",
                 s.onboarding_key_text,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_st },
                 |move txt| Msg.OnboardingKeyChanged(move txt),
             )
             v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SaveOnboardingKey)
             v.row("ob_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                v.button_box("ob_save", "Save Key & Start", .Fill, .Fixed { pt: 36.0 }, primary_st, .SaveOnboardingKey)
-                v.button_box("ob_skip", "Skip — Stay Local", .Fill, .Fixed { pt: 36.0 }, secondary_st, .SkipOnboarding)
+                v.button_box("ob_save", "Save Key & Start", .Fill, .Fixed { pt: 38.0 }, primary_st, .SaveOnboardingKey)
+                v.button_box("ob_skip", "Skip — Stay Local", .Fill, .Fixed { pt: 38.0 }, secondary_st, .SkipOnboarding)
             }
         }
     }
 }
 
 // ============================================================================
-// 10. Compact Cmd+, Settings Modal (NOT a tab!)
+// 10. Compact Cmd+, Settings Modal (Frosted Material 3 + Reduce Motion)
 // ============================================================================
 
-priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, theme: ui.tokens.Theme) {
+priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, lx: f32, phase: f32) {
     let scrim_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if s.dark_mode { 0.52 } else { 0.24 })),
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if s.dark_mode { 0.58 } else { 0.24 })),
         overlay: true,
         blocks_input: true,
     })
-    let modal_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_surface).with_alpha(if s.dark_mode { 0.94 } else { 0.98 })),
-        border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
-        radius: 16.0,
-        corners: .Squircle,
-        pad: ui.Insets.all(24.0),
-        overlay: true,
-        blocks_input: true,
-        frost: 0.90,
-        glass: .Surface,
-        glass_rim: .Some(rim_modal_accent()),
-        shadow_blur: 24.0,
-        shadow_dy: 10.0,
-        shadow_alpha: if s.dark_mode { 0.50 } else { 0.16 },
-    })
-    let title_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let modal_st = modal_black_chrome_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        16.0,
+        .None,
+        ui.Insets.all(24.0),
+        12.0,
+        true,
+    )
+    let title_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(18.0, ui.FACE_LIGHT) })
     let lbl_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
-    let muted_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let muted_st = v.style(ui.Style { color: .Some(ui_col(pal.text_muted)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
     let mono_st = v.style(ui.Style { color: .Some(ui_col(pal.text_faint)), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
-    let line_st = v.style(ui.Style { bg: .Some(ui_col(pal.border).with_alpha(0.75)) })
+    let line_st = v.style(ui.Style { bg: .Some(hairline_col(s.dark_mode)) })
     let field_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_base)),
+        bg: .Some(if s.dark_mode { ui.Color.srgb(6u8, 6u8, 8u8, 0.98) } else { ui.Color.srgb(248u8, 249u8, 251u8, 0.98) }),
         border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
-        radius: 7.0,
+        border: .Some(if s.dark_mode { ui.Color.srgb(42u8, 44u8, 52u8, 1.0) } else { ui_col(pal.border) }),
+        radius: 8.0,
         pad: ui.Insets.xy(10.0, 6.0),
         color: .Some(ui_col(pal.text_primary)),
         font: ui.Font.sized(12.5, ui.FACE_MONO),
     })
     let btn_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_elevated)),
-        hover_bg: .Some(ui_col(pal.bg_selected)),
+        bg: .Some(if s.dark_mode { ui.Color.srgb(17u8, 18u8, 22u8, 0.98) } else { ui.Color.srgb(238u8, 240u8, 245u8, 0.98) }),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(28u8, 30u8, 36u8, 1.0) } else { ui.Color.srgb(226u8, 229u8, 236u8, 1.0) }),
         border_w: 1.0,
-        border: .Some(ui_col(pal.border)),
-        radius: 7.0,
+        border: .Some(if s.dark_mode { ui.Color.srgb(52u8, 56u8, 66u8, 0.85) } else { ui_col(pal.border) }),
+        radius: 8.0,
+        corners: .Squircle,
         pad: ui.Insets.xy(12.0, 6.0),
         color: .Some(ui_col(pal.text_primary)),
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        glass: .Surface,
+        glass_rim: .Some(rim_black_chrome(lx, phase, 0.78)),
     })
-    let primary_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.accent)),
-        hover_bg: .Some(ui_col(pal.accent_bright)),
-        radius: 7.0,
-        pad: ui.Insets.xy(12.0, 6.0),
-        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-    })
+    let primary_st = ruby_chrome_pill_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        1.0,
+        8.0,
+        .Squircle,
+        ui.Insets.xy(12.0, 6.0),
+        ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    )
 
     v.col("settings_scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
-        v.col("settings_modal", ui.Box { w: .Fixed { pt: 484.0 }, h: .Hug, gap: 14.0, style: modal_st }) { mut v =>
+        v.col("settings_modal", ui.Box { w: .Fixed { pt: 492.0 }, h: .Hug, gap: 14.0, style: modal_st }) { mut v =>
             v.row("s_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 v.text("st", "Settings", title_st)
                 v.space()
@@ -1356,9 +1820,18 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
             v.row("s_theme", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 v.text("tl", "Appearance", lbl_st)
                 v.space()
-                ui.kit.segments(mut v, "theme_seg", ["Dark", "Light"], if s.dark_mode { 0u64 } else { 1u64 }, 132.0, theme, |ix| {
+                draw_chrome_segments(mut v, "theme_seg", ["Dark", "Light"], if s.dark_mode { 0u64 } else { 1u64 }, 138.0, 30.0, s.dark_mode, lx, phase, |ix| {
                     if (ix == 0u64) != s.dark_mode { Msg.ToggleTheme } else { Msg.Noop }
                 })
+            }
+
+            // Accessibility: Reduce Motion
+            v.row("s_motion", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.col("ml", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("l", "Reduce motion", lbl_st)
+                    v.text("d", "Snaps chart morphs and disables ambient chrome drift", muted_st)
+                }
+                draw_chrome_switch(mut v, "motion_sw", s.light_rig.reduce_motion, .ToggleReduceMotion, s.dark_mode, lx, phase)
             }
 
             let is_gemini = s.ai_config.provider == .Gemini
@@ -1368,7 +1841,7 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
             v.row("s_prov", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 v.text("pl", "AI Provider", lbl_st)
                 v.space()
-                ui.kit.segments(mut v, "prov_seg", ["Gemini Decisions 2", "OpenAI"], if is_gemini { 0u64 } else { 1u64 }, 292.0, theme, |ix| {
+                draw_chrome_segments(mut v, "prov_seg", ["Gemini Decisions 2", "OpenAI"], if is_gemini { 0u64 } else { 1u64 }, 292.0, 30.0, s.dark_mode, lx, phase, |ix| {
                     if ix == 0u64 { Msg.SetAiProvider(.Gemini) } else { Msg.SetAiProvider(.OpenAI) }
                 })
             }
@@ -1379,7 +1852,7 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
                     v.text("l", if is_gemini { "Gemini Decisions 2" } else { "OpenAI Natural Language" }, lbl_st)
                     v.text("d", if active_saved { "Key stored in macOS Keychain" } else { "No key saved — running 100% locally" }, muted_st)
                 }
-                ui.kit.switch(mut v, "ai_sw", "", s.ai_config.enabled, .ToggleAiEnabled, theme)
+                draw_chrome_switch(mut v, "ai_sw", s.ai_config.enabled, .ToggleAiEnabled, s.dark_mode, lx, phase)
             }
 
             // Keychain key entry
@@ -1393,7 +1866,7 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
                     "s_key_in",
                     ph,
                     s.settings_key_text,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: field_st },
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st },
                     |move txt| Msg.SettingsKeyChanged(move txt),
                 )
                 v.button_styled("s_save", "Save", primary_st, .SaveSettingsKey)
@@ -1402,7 +1875,7 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
                 }
             }
 
-            // Model row (Gemini Decisions 2 model badge or OpenAI tier selector)
+            // Model row
             if is_gemini {
                 v.row("s_model", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                     v.text("tl", "Model", lbl_st)
@@ -1414,7 +1887,7 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
                     v.text("tl", "Model tier", lbl_st)
                     v.space()
                     let t_ix: u64 = match s.ai_config.responses_tier { .Luna => 0u64, .Sol => 1u64, .Astra => 2u64 }
-                    ui.kit.segments(mut v, "tier_seg", ["Luna", "Sol", "Astra"], t_ix, 198.0, theme, |ix| {
+                    draw_chrome_segments(mut v, "tier_seg", ["Luna", "Sol", "Astra"], t_ix, 198.0, 30.0, s.dark_mode, lx, phase, |ix| {
                         if ix == 0u64 { Msg.SetModelTier(.Luna) } else if ix == 2u64 { Msg.SetModelTier(.Astra) } else { Msg.SetModelTier(.Sol) }
                     })
                 }
@@ -1426,7 +1899,7 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
                     v.text("l", "Share sample values", lbl_st)
                     v.text("d", "Off sends schema metadata only · datasets stay in DuckDB", muted_st)
                 }
-                ui.kit.switch(mut v, "samp_sw", "", s.ai_config.send_sample_rows, .ToggleSendSamples, theme)
+                draw_chrome_switch(mut v, "samp_sw", s.ai_config.send_sample_rows, .ToggleSendSamples, s.dark_mode, lx, phase)
             }
 
             v.rect("s_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
@@ -1440,30 +1913,27 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
 }
 
 // ============================================================================
-// 11. Floating Auto-Dismissing Toast Pill (no bottom status bar!)
+// 11. Floating Auto-Dismissing Smoked-Glass Toast Pill
 // ============================================================================
 
-priv fn draw_toast_pill(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette) {
+priv fn draw_toast_pill(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, lx: f32, phase: f32) {
     let accent = if s.toast_is_error { ui_col(pal.danger) } else { ui_col(pal.ok) }
-    let pill_st = v.style(ui.Style {
-        bg: .Some(ui_col(pal.bg_elevated).with_alpha(if s.dark_mode { 0.88 } else { 0.95 })),
-        border_w: 1.0,
-        border: .Some(if s.toast_is_error { ui_col(pal.danger).with_alpha(0.55) } else { ui_col(pal.border) }),
-        radius: 14.0,
-        corners: .Capsule,
-        pad: ui.Insets.xy(12.0, 6.0),
-        overlay: true,
-        blocks_input: false,
-        frost: 0.85,
-        glass: .Pill,
-        shadow_blur: 14.0,
-        shadow_dy: 6.0,
-        shadow_alpha: if s.dark_mode { 0.35 } else { 0.12 },
-    })
+    let pill_st = black_chrome_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        phase,
+        0.88,
+        14.0,
+        .Capsule,
+        ui.Insets.xy(14.0, 7.0),
+        true,
+        0.86,
+    )
     let txt_st = v.style(ui.Style { color: .Some(ui_col(pal.text_primary)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
     let dot_st = v.style(ui.Style { bg: .Some(accent), radius: 3.0 })
 
-    v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets { top: TITLEBAR_H + 12.0, right: 18.0, bottom: 0.0, left: 0.0 } }) { mut v =>
+    v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets { top: TITLEBAR_H + 12.0, right: 20.0, bottom: 0.0, left: 0.0 } }) { mut v =>
         v.row("toast_pill", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: pill_st }) { mut v =>
             v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
             v.text("msg", s.toast_msg, txt_st)

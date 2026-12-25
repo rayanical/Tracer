@@ -1,0 +1,471 @@
+namespace tracer
+
+// Frame-rate-independent physical springs, cursor-reactive lighting rig, and smooth chart
+// morphing for Tracer's Obsidian, Black Chrome, Smoked Glass & Polished Red Chrome UI.
+// All motion types honor `reduce_motion` and sleep completely on idle/blur (0% idle GPU).
+
+pub const LIGHT_DEFAULT_X: f32 = 0.78
+pub const LIGHT_DEFAULT_Y: f32 = 0.25
+pub const AMBIENT_PERIOD_SEC: f32 = 14.0
+pub const AMBIENT_IDLE_SLEEP_NS: u64 = 25_000_000_000u64
+
+priv fn clamp_f32_m(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clamp_f64_m(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clone_str_vec_m(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn clone_chart_points_m(src: [engine.ChartPoint]) -> Vec<engine.ChartPoint> {
+    let out: Vec<engine.ChartPoint> = Vec.with_capacity<engine.ChartPoint>(src.len())
+    for i in 0..src.len() {
+        let vals: Vec<f64> = Vec.with_capacity<f64>(src[i].values.len())
+        for j in 0..src[i].values.len() {
+            vals.push(src[i].values[j])
+        }
+        out.push(engine.ChartPoint {
+            label: src[i].label.clone(),
+            values: move vals,
+            is_others: src[i].is_others,
+        })
+    }
+    out
+}
+
+/// Damped 1D physical spring stepped analytically so it stays unconditionally stable
+/// across frame-rate drops and variable refresh rates.
+pub struct Spring1D {
+    pub value: f32
+    pub target: f32
+    pub velocity: f32 = 0.0
+    pub stiffness: f32 = 280.0
+    pub damping: f32 = 28.0
+}
+
+pub fn Spring1D.new(initial: f32, stiffness: f32, damping: f32) -> Spring1D {
+    let v = if std.f32.is_finite(initial) { initial } else { 0.0 }
+    Spring1D {
+        value: v,
+        target: v,
+        velocity: 0.0,
+        stiffness: if stiffness > 0.0 && std.f32.is_finite(stiffness) { stiffness } else { 280.0 },
+        damping: if damping > 0.0 && std.f32.is_finite(damping) { damping } else { 28.0 },
+    }
+}
+
+pub fn Spring1D.snap(mut s: Spring1D, v: f32) {
+    let safe = if std.f32.is_finite(v) { v } else { 0.0 }
+    s.value = safe
+    s.target = safe
+    s.velocity = 0.0
+}
+
+pub fn Spring1D.is_moving(s: Spring1D) -> bool {
+    (s.value - s.target).abs() >= 0.001 || s.velocity.abs() >= 0.005
+}
+
+/// Advances the spring by `dt` seconds (clamped to `0.001..0.04s`).
+/// Snaps cleanly to `target` when `|value - target| < 0.001 && |velocity| < 0.005`.
+/// Returns `true` while the spring is still in motion.
+pub fn Spring1D.step(mut s: Spring1D, dt: f32) -> bool {
+    if !std.f32.is_finite(s.value) || !std.f32.is_finite(s.target) || !std.f32.is_finite(s.velocity) {
+        s.snap(if std.f32.is_finite(s.target) { s.target } else { 0.0 })
+        return false
+    }
+    if !s.is_moving() {
+        s.value = s.target
+        s.velocity = 0.0
+        return false
+    }
+    let safe_dt = if std.f32.is_finite(dt) { clamp_f32_m(dt, 0.001, 0.04) } else { 0.016 }
+    let k = if s.stiffness > 0.01 && std.f32.is_finite(s.stiffness) { s.stiffness } else { 280.0 }
+    let c = if s.damping > 0.01 && std.f32.is_finite(s.damping) { s.damping } else { 28.0 }
+    let w = std.f32.sqrt(k)
+    let z = c / (2.0 * w)
+    let x0 = s.value - s.target
+    let v0 = s.velocity
+
+    let x_next = 0.0
+    let v_next = 0.0
+
+    if (z - 1.0).abs() < 0.001 {
+        let e = std.f32.exp(-w * safe_dt)
+        let b = v0 + w * x0
+        x_next = e * (x0 + b * safe_dt)
+        v_next = e * (v0 - w * b * safe_dt)
+    } else if z < 1.0 {
+        let sigma = z * w
+        let wd = w * std.f32.sqrt(1.0 - z * z)
+        let e = std.f32.exp(-sigma * safe_dt)
+        let cs = std.f32.cos(wd * safe_dt)
+        let sn = std.f32.sin(wd * safe_dt)
+        let b = (v0 + sigma * x0) / wd
+        x_next = e * (x0 * cs + b * sn)
+        v_next = e * ((b * wd - sigma * x0) * cs - (x0 * wd + sigma * b) * sn)
+    } else {
+        let root = std.f32.sqrt(z * z - 1.0)
+        let sum = z + root
+        let slow = -w / sum
+        let fast = -(w * sum)
+        let gap = slow - fast
+        let c1 = (v0 - fast * x0) / gap
+        let c2 = x0 - c1
+        let e_slow = std.f32.exp(slow * safe_dt)
+        let e_fast = std.f32.exp(fast * safe_dt)
+        x_next = c1 * e_slow + c2 * e_fast
+        v_next = c1 * slow * e_slow + c2 * fast * e_fast
+    }
+
+    if !std.f32.is_finite(x_next) || !std.f32.is_finite(v_next) {
+        s.value = s.target
+        s.velocity = 0.0
+        return false
+    }
+    s.value = s.target + x_next
+    s.velocity = v_next
+    if !s.is_moving() {
+        s.value = s.target
+        s.velocity = 0.0
+        return false
+    }
+    true
+}
+
+/// Cursor-reactive studio light rig driving specular highlights across chrome & smoked glass.
+/// Defaults to `(0.78, 0.25)` so initial & headless renders exhibit crisp top-right silver
+/// and bottom-left/bottom-right molten red-chrome reflections before any mouse motion.
+pub struct LightRig {
+    pub cursor_x: Spring1D = Spring1D { value: 0.78, target: 0.78, velocity: 0.0, stiffness: 220.0, damping: 24.0 }
+    pub cursor_y: Spring1D = Spring1D { value: 0.25, target: 0.25, velocity: 0.0, stiffness: 220.0, damping: 24.0 }
+    pub ambient_phase: f32 = 0.0
+    pub last_tick_ns: u64 = 0u64
+    pub last_input_ns: u64 = 0u64
+    pub window_focused: bool = true
+    pub reduce_motion: bool = false
+}
+
+pub fn LightRig.new() -> LightRig {
+    LightRig {}
+}
+
+pub fn LightRig.new_at(now_ns: u64) -> LightRig {
+    LightRig { last_tick_ns: now_ns, last_input_ns: now_ns }
+}
+
+pub fn LightRig.on_pointer(mut r: LightRig, nx: f32, ny: f32, now_ns: u64) {
+    let cx = if std.f32.is_finite(nx) { clamp_f32_m(nx, 0.0, 1.0) } else { LIGHT_DEFAULT_X }
+    let cy = if std.f32.is_finite(ny) { clamp_f32_m(ny, 0.0, 1.0) } else { LIGHT_DEFAULT_Y }
+    if r.reduce_motion {
+        r.cursor_x.snap(cx)
+        r.cursor_y.snap(cy)
+    } else {
+        r.cursor_x.target = cx
+        r.cursor_y.target = cy
+    }
+    r.last_input_ns = now_ns
+    if r.last_tick_ns == 0u64 {
+        r.last_tick_ns = now_ns
+    }
+}
+
+pub fn LightRig.on_focus(mut r: LightRig, focused: bool, now_ns: u64) {
+    r.window_focused = focused
+    if focused {
+        r.last_input_ns = now_ns
+        r.last_tick_ns = now_ns
+    }
+}
+
+pub fn LightRig.needs_fast_frames(r: LightRig) -> bool {
+    !r.reduce_motion && (r.cursor_x.is_moving() || r.cursor_y.is_moving())
+}
+
+/// Returns true only while focused, motion is allowed, and input occurred within the last 25s.
+/// Past 25s of idle or on window blur, ambient specular drift sleeps for 0% idle GPU usage.
+pub fn LightRig.needs_ambient_tick(r: LightRig, now_ns: u64) -> bool {
+    !r.reduce_motion
+        && r.window_focused
+        && now_ns >= r.last_input_ns
+        && (now_ns - r.last_input_ns) < AMBIENT_IDLE_SLEEP_NS
+}
+
+/// Adaptive event-loop wait timeout in milliseconds (`16ms` fast, `33ms` ambient, `0` sleep).
+pub fn LightRig.recommended_wait_ms(r: LightRig, now_ns: u64) -> u64 {
+    if r.needs_fast_frames() {
+        16u64
+    } else if r.needs_ambient_tick(now_ns) {
+        33u64
+    } else {
+        0u64
+    }
+}
+
+/// Advances cursor springs and ambient specular phase.
+/// Returns `true` when shader lighting parameters changed meaningfully enough to redraw.
+pub fn LightRig.step(mut r: LightRig, now_ns: u64) -> bool {
+    let prev_x = r.cursor_x.value
+    let prev_y = r.cursor_y.value
+    let prev_phase = r.ambient_phase
+
+    let dt = if r.last_tick_ns == 0u64 {
+        r.last_tick_ns = now_ns
+        if r.last_input_ns == 0u64 {
+            r.last_input_ns = now_ns
+        }
+        0.016
+    } else if now_ns > r.last_tick_ns {
+        let elapsed_ns = now_ns - r.last_tick_ns
+        r.last_tick_ns = now_ns
+        (elapsed_ns.to_f64() / 1_000_000_000.0).to_f32()
+    } else {
+        0.0
+    }
+
+    if r.reduce_motion {
+        r.cursor_x.snap(r.cursor_x.target)
+        r.cursor_y.snap(r.cursor_y.target)
+        return (r.cursor_x.value - prev_x).abs() > 0.0005
+            || (r.cursor_y.value - prev_y).abs() > 0.0005
+    }
+
+    if dt > 0.0 {
+        let _ = r.cursor_x.step(dt)
+        let _ = r.cursor_y.step(dt)
+        if r.needs_ambient_tick(now_ns) {
+            let ambient_dt = clamp_f32_m(dt, 0.0, 0.1)
+            let next_phase = r.ambient_phase + ambient_dt / AMBIENT_PERIOD_SEC
+            r.ambient_phase = next_phase - next_phase.floor()
+        }
+    }
+
+    (r.cursor_x.value - prev_x).abs() > 0.0005
+        || (r.cursor_y.value - prev_y).abs() > 0.0005
+        || (r.ambient_phase - prev_phase).abs() > 0.001
+}
+
+/// Smoothly interpolates `engine.AggregateResult` values across filters, sorts, and compatible
+/// chart type switches while preserving exact analytical values at rest (`t = 1.0`).
+pub struct ChartMorph {
+    pub from_points: Vec<engine.ChartPoint> = []
+    pub from_y_min: f64 = 0.0
+    pub from_y_max: f64 = 1.0
+    pub progress: Spring1D = Spring1D { value: 1.0, target: 1.0, velocity: 0.0, stiffness: 280.0, damping: 32.0 }
+    pub active: bool = false
+}
+
+pub fn ChartMorph.new() -> ChartMorph {
+    ChartMorph {}
+}
+
+priv fn charts_morph_compatible(a: engine.ChartType, b: engine.ChartType) -> bool {
+    if a == b {
+        return true
+    }
+    let a_curve = a == .Line || a == .Area
+    let b_curve = b == .Line || b == .Area
+    a_curve && b_curve
+}
+
+priv fn chart_value_bounds(res: engine.AggregateResult) -> (f64, f64) {
+    let lo = 0.0
+    let hi = 0.0
+    let saw = false
+    for i in 0..res.points.len() {
+        let vals = res.points[i].values.view_of()
+        for j in 0..vals.len() {
+            let v = vals[j]
+            if !std.f64.is_finite(v) {
+                continue
+            }
+            if !saw {
+                lo = if v < 0.0 { v } else { 0.0 }
+                hi = if v > 0.0 { v } else { 0.0 }
+                saw = true
+            } else {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    }
+    if !saw || (hi - lo).abs() < 1e-12 {
+        (0.0, if hi > 0.0 { hi } else { 1.0 })
+    } else {
+        (lo, hi)
+    }
+}
+
+pub fn ChartMorph.begin(
+    mut m: ChartMorph,
+    prev: Option<engine.AggregateResult>,
+    next: engine.AggregateResult,
+    reduce_motion: bool,
+) {
+    if reduce_motion || next.points.is_empty() {
+        m.from_points = []
+        m.progress.snap(1.0)
+        m.active = false
+        return
+    }
+    match prev {
+        .None => {
+            m.from_points = []
+            m.progress.snap(1.0)
+            m.active = false
+        }
+        .Some(p) => {
+            if p.points.is_empty() || !charts_morph_compatible(p.chart_type, next.chart_type) {
+                m.from_points = []
+                m.progress.snap(1.0)
+                m.active = false
+                return
+            }
+            let (lo, hi) = chart_value_bounds(p)
+            m.from_points = clone_chart_points_m(p.points.view_of())
+            m.from_y_min = lo
+            m.from_y_max = hi
+            m.progress = Spring1D {
+                value: 0.0,
+                target: 1.0,
+                velocity: 0.0,
+                stiffness: 280.0,
+                damping: 32.0,
+            }
+            m.active = true
+        }
+    }
+}
+
+/// Advances the morph spring. Returns `true` while still animating.
+pub fn ChartMorph.step(mut m: ChartMorph, dt: f32) -> bool {
+    if !m.active {
+        return false
+    }
+    let moving = m.progress.step(dt)
+    if !moving {
+        m.progress.snap(1.0)
+        m.active = false
+        m.from_points = []
+    }
+    moving
+}
+
+/// Smoothly interpolates Y-axis bounds during an active morph; exact at rest.
+pub fn ChartMorph.lerp_bounds(m: ChartMorph, target_min: f64, target_max: f64) -> (f64, f64) {
+    if !m.active || m.progress.value >= 0.999 {
+        (target_min, target_max)
+    } else {
+        let t = clamp_f64_m(m.progress.value.to_f64(), 0.0, 1.0)
+        (
+            m.from_y_min + (target_min - m.from_y_min) * t,
+            m.from_y_max + (target_max - m.from_y_max) * t,
+        )
+    }
+}
+
+/// Samples an interpolated `AggregateResult` matching shared labels between `from_points`
+/// and `target.points`. New labels grow smoothly from baseline `0.0`.
+/// At rest (`!active` or `progress >= 0.999`), returns `target` values untouched.
+pub fn ChartMorph.sample(m: ChartMorph, target: engine.AggregateResult) -> engine.AggregateResult {
+    if !m.active || m.progress.value >= 0.999 || m.from_points.is_empty() {
+        return engine.AggregateResult {
+            dataset_id: target.dataset_id.clone(),
+            dataset_version: target.dataset_version,
+            title: target.title.clone(),
+            chart_type: target.chart_type,
+            aggregation: target.aggregation,
+            is_overall: target.is_overall,
+            count_rows: target.count_rows,
+            x_axis_key: target.x_axis_key.clone(),
+            x_axis_label: target.x_axis_label.clone(),
+            y_axis_keys: clone_str_vec_m(target.y_axis_keys.view_of()),
+            y_axis_labels: clone_str_vec_m(target.y_axis_labels.view_of()),
+            series_labels: clone_str_vec_m(target.series_labels.view_of()),
+            time_bucket: target.time_bucket,
+            others_label: target.others_label.clone(),
+            points: clone_chart_points_m(target.points.view_of()),
+            total_matched_rows: target.total_matched_rows,
+            sql_executed: target.sql_executed.clone(),
+            warnings: clone_str_vec_m(target.warnings.view_of()),
+            answer_text: target.answer_text.clone(),
+        }
+    }
+
+    let t = clamp_f64_m(m.progress.value.to_f64(), 0.0, 1.05)
+    let from_len = m.from_points.len()
+    let use_index_fast = from_len > 256u64 || target.points.len() > 256u64
+    let pts: Vec<engine.ChartPoint> = Vec.with_capacity<engine.ChartPoint>(target.points.len())
+
+    for i in 0..target.points.len() {
+        let np = target.points[i].label.clone()
+        let match_idx: Option<u64> = .None
+        if use_index_fast {
+            if i < from_len && m.from_points[i].label == np {
+                match_idx = .Some(i)
+            }
+        } else {
+            for j in 0..from_len {
+                if m.from_points[j].label == np {
+                    match_idx = .Some(j)
+                    break
+                }
+            }
+        }
+
+        let vals: Vec<f64> = Vec.with_capacity<f64>(target.points[i].values.len())
+        for s in 0..target.points[i].values.len() {
+            let to_v = target.points[i].values[s]
+            let from_v = match match_idx {
+                .Some(idx) => {
+                    if s < m.from_points[idx].values.len() {
+                        m.from_points[idx].values[s]
+                    } else {
+                        0.0
+                    }
+                }
+                .None => 0.0
+            }
+            let v = from_v + (to_v - from_v) * t
+            if from_v >= 0.0 && to_v >= 0.0 && v < 0.0 {
+                v = 0.0
+            }
+            vals.push(v)
+        }
+
+        pts.push(engine.ChartPoint {
+            label: move np,
+            values: move vals,
+            is_others: target.points[i].is_others,
+        })
+    }
+
+    engine.AggregateResult {
+        dataset_id: target.dataset_id.clone(),
+        dataset_version: target.dataset_version,
+        title: target.title.clone(),
+        chart_type: target.chart_type,
+        aggregation: target.aggregation,
+        is_overall: target.is_overall,
+        count_rows: target.count_rows,
+        x_axis_key: target.x_axis_key.clone(),
+        x_axis_label: target.x_axis_label.clone(),
+        y_axis_keys: clone_str_vec_m(target.y_axis_keys.view_of()),
+        y_axis_labels: clone_str_vec_m(target.y_axis_labels.view_of()),
+        series_labels: clone_str_vec_m(target.series_labels.view_of()),
+        time_bucket: target.time_bucket,
+        others_label: target.others_label.clone(),
+        points: move pts,
+        total_matched_rows: target.total_matched_rows,
+        sql_executed: target.sql_executed.clone(),
+        warnings: clone_str_vec_m(target.warnings.view_of()),
+        answer_text: target.answer_text.clone(),
+    }
+}
