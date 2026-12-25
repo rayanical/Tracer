@@ -420,9 +420,9 @@ priv fn plan_lens_gemini(
                         audit: .Some(move audit),
                     }
                 }
-                if intent == .FilterData || intent == .CompareGroups {
+                if intent == .FilterData {
                     let local = plan_lens_local(meta.clone(), prompt, current_query.clone(), active_filters)
-                    if local.intent == .FilterData || local.intent == .CompareGroups {
+                    if local.intent == .FilterData {
                         return PlannedAnswer {
                             intent: local.intent,
                             command: move local.command,

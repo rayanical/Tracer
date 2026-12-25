@@ -981,10 +981,10 @@ priv fn draw_followup_overlay(
         is_dark,
         lx,
         phase,
-        12.0,
+        10.0,
         .None,
-        ui.Insets.xy(10.0, 8.0),
-        8.0,
+        ui.Insets.xy(6.0, 3.0),
+        6.0,
         true,
     )
     let chip_st = v.style(ui.Style {
@@ -992,19 +992,19 @@ priv fn draw_followup_overlay(
         hover_bg: .Some(ui_col(pal.accent_soft)),
         border_w: 1.0,
         border: .Some(if is_dark { ui.Color.srgb(44u8, 48u8, 56u8, 0.80) } else { ui_col(pal.border) }),
-        radius: 9.0,
+        radius: 8.0,
         corners: .Capsule,
-        pad: ui.Insets.xy(12.0, 5.0),
+        pad: ui.Insets.xy(10.0, 3.0),
         color: .Some(ui_col(pal.text_primary)),
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
     })
 
     v.col("followup_overlay", ui.Box {
         w: .Fill,
         h: .Fill,
         justify: .End,
-        align: .Start,
-        pad: ui.Insets { top: 0.0, right: pad_x, bottom: 80.0, left: pad_x },
+        align: .Center,
+        pad: ui.Insets { top: 0.0, right: pad_x, bottom: 75.0, left: pad_x },
     }) { mut v =>
         v.row("followup_strip", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: strip_st }) { mut v =>
             let max_f = if tab.follow_ups.len() > 3u64 { 3u64 } else { tab.follow_ups.len() }

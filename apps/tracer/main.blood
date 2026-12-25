@@ -553,8 +553,9 @@ priv fn run_desktop_loop(
             state.toast_until_ns = 0u64
             state.bump_rev()
         }
-        // Drain any completed background worker events immediately
+        // Drain any completed background worker events immediately and flush any follow-up DB/AI commands
         let _ = drain_worker_events(mut state, evt_rx)
+        flush_to_channels(mut state, db_tx, ai_tx)
         // Advance smooth chart morphs & cursor spring when actively animating
         if state.is_fast_animating() {
             let _ = state.step_animations(state.now_ns)
@@ -640,6 +641,7 @@ priv fn run_desktop_loop(
                         }
                         .PollWorkers => {
                             let _ = drain_worker_events(mut state, evt_rx)
+                            flush_to_channels(mut state, db_tx, ai_tx)
                         }
                         .PollDrop => {
                             loop {
