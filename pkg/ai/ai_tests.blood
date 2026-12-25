@@ -722,3 +722,250 @@ test "offline planner no Line leak on categorical X, split follow-up, and curren
         assert ov.query.y_axis_keys.len() == 1u64 && ov.query.y_axis_keys[0] == "order_amount"
     }
 }
+
+layer MockLunaBriefOk: net_curl.HttpClient {
+    fn send(req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        if !req.url.ends_with("/v1/responses") {
+            return net_curl.HttpResponse { status: 404, body: "{}" }
+        }
+        if !req.body.contains("\"model\": \"gpt-6-luna\"") || !req.body.contains("\"store\": false") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"brief must use gpt-6-luna with store: false\"}" }
+        }
+        if !req.body.contains("\"reasoning\": {\"effort\":\"none\"}") || !req.body.contains("\"max_output_tokens\": 220") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"expected reasoning effort none and max_output_tokens 220\"}" }
+        }
+        if !req.body.contains("\"input\": [") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"expected structured input array\"}" }
+        }
+        let ans = "{\"summary\":\"Global panel tracking life expectancy, population, and GDP per capita across 5 continents from 1952 to 2007.\",\"caveat\":\"No missing cells detected; GDP per capita contains outliers.\"}"
+        net_curl.HttpResponse {
+            status: 200,
+            body: "{\"output_text\":${std.json.encode(ans)}}",
+            latency_ms: 84u64,
+        }
+    }
+}
+
+layer MockDualKeyChartOnly: net_curl.HttpClient {
+    fn send(req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        if req.url.contains("/v1/responses") {
+            fail net_curl.HttpError { message: "chart mutation must NOT call OpenAI /v1/responses" }
+        }
+        if req.url.ends_with("/v1beta/decisions") {
+            if !req.body.contains("\"ask_llm\"") {
+                return net_curl.HttpResponse { status: 400, body: "{\"error\":\"gemini payload missing ask_llm intent\"}" }
+            }
+            let body = """
+{
+  "answers": {
+    "intent": { "type": "choice", "choice": "update_view", "probabilities": { "update_view": 0.96 }, "confidence": 0.96 },
+    "chart_type": { "type": "choice", "choice": "bar", "probabilities": { "bar": 0.94 }, "confidence": 0.94 },
+    "aggregation": { "type": "choice", "choice": "mean", "probabilities": { "mean": 0.95 }, "confidence": 0.95 },
+    "x_axis": { "type": "choice", "choice": "continent", "probabilities": { "continent": 0.99 }, "confidence": 0.99 },
+    "y_axis": { "type": "choice", "choice": "life_exp", "probabilities": { "life_exp": 0.98 }, "confidence": 0.98 },
+    "compare_by": { "type": "choice", "choice": "none", "probabilities": { "none": 0.97 }, "confidence": 0.97 }
+  }
+}
+"""
+            return net_curl.HttpResponse { status: 200, body, latency_ms: 31u64 }
+        }
+        net_curl.HttpResponse { status: 404, body: "{}" }
+    }
+}
+
+layer MockDualKeyAskLlm: net_curl.HttpClient {
+    fn send(req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        if req.url.ends_with("/v1beta/decisions") {
+            if !req.body.contains("\"ask_llm\"") {
+                return net_curl.HttpResponse { status: 400, body: "{\"error\":\"gemini payload missing ask_llm intent\"}" }
+            }
+            let body = """
+{
+  "answers": {
+    "intent": { "type": "choice", "choice": "ask_llm", "probabilities": { "ask_llm": 0.97 }, "confidence": 0.97 },
+    "chart_type": { "type": "choice", "choice": "bar", "probabilities": { "bar": 0.5 }, "confidence": 0.5 },
+    "aggregation": { "type": "choice", "choice": "mean", "probabilities": { "mean": 0.5 }, "confidence": 0.5 },
+    "x_axis": { "type": "choice", "choice": "continent", "probabilities": { "continent": 0.5 }, "confidence": 0.5 },
+    "y_axis": { "type": "choice", "choice": "life_exp", "probabilities": { "life_exp": 0.5 }, "confidence": 0.5 },
+    "compare_by": { "type": "choice", "choice": "none", "probabilities": { "none": 0.9 }, "confidence": 0.9 }
+  }
+}
+"""
+            return net_curl.HttpResponse { status: 200, body, latency_ms: 28u64 }
+        }
+        if req.url.ends_with("/v1/responses") {
+            if !req.body.contains("\"model\": \"gpt-6-luna\"") || !req.body.contains("\"store\": false") {
+                return net_curl.HttpResponse { status: 400, body: "{\"error\":\"qa must use gpt-6-luna with store: false\"}" }
+            }
+            if !req.body.contains("Oceania=") || !req.body.contains("Chart points") {
+                return net_curl.HttpResponse { status: 400, body: "{\"error\":\"missing grounded chart values\"}" }
+            }
+            if !req.body.contains("prior turn one") || !req.body.contains("prior assistant reply") {
+                return net_curl.HttpResponse { status: 400, body: "{\"error\":\"missing verbatim ConversationContext turns\"}" }
+            }
+            if !req.body.contains("why did Oceania lead?") {
+                return net_curl.HttpResponse { status: 400, body: "{\"error\":\"missing user question\"}" }
+            }
+            let qa = "{\"answer\":\"Oceania leads the current view in average life expectancy based on the computed continent averages.\",\"suggested_prompt\":\"Life expectancy over time by continent\"}"
+            return net_curl.HttpResponse {
+                status: 200,
+                body: "{\"output_text\":${std.json.encode(qa)}}",
+                latency_ms: 112u64,
+            }
+        }
+        net_curl.HttpResponse { status: 404, body: "{}" }
+    }
+}
+
+test "ConversationContext preserves 15+ turns verbatim under budget and compacts oldest when exceeded" {
+    let ctx = ConversationContext.new()
+    for i in 0..16u64 {
+        let role = if i % 2u64 == 0u64 { "user" } else { "assistant" }
+        ctx.push(role, "Turn ${i} exploring continent trends and life expectancy metrics in detail.", "continent x life_exp")
+    }
+    assert ctx.turns.len() == 16u64
+    assert ctx.summary.is_empty()
+    let est_full = ctx.estimate_tokens()
+    assert est_full > 0u64 && est_full < 12000u64
+
+    // Compacting against the generous 12,000-token budget keeps all 16 turns verbatim
+    ctx.compact_if_needed(12000u64)
+    assert ctx.turns.len() == 16u64
+    assert ctx.summary.is_empty()
+
+    // Compacting against a tight budget summarizes oldest turns and preserves newest verbatim turns
+    ctx.compact_if_needed(120u64)
+    assert ctx.turns.len() < 16u64 && ctx.turns.len() >= 2u64
+    assert !ctx.summary.is_empty()
+    assert ctx.summary.contains("Turn 0")
+    let last_turn = ctx.turns[ctx.turns.len() - 1u64]
+    assert last_turn.content.contains("Turn 15")
+
+    ctx.clear()
+    assert ctx.turns.is_empty() && ctx.summary.is_empty() && ctx.estimate_tokens() == 0u64
+}
+
+test "AiConfig defaults to Luna, supports dual keys, and dataset brief runs local fallback and gpt-6-luna" {
+    let def_cfg = AiConfig {}
+    assert def_cfg.responses_tier == .Luna
+    assert def_cfg.auto_brief == true
+    assert !def_cfg.has_openai_key() && !def_cfg.has_gemini_key() && !def_cfg.has_any_key()
+
+    let dual = AiConfig {
+        provider: .Gemini,
+        enabled: true,
+        gemini_api_key: "gm-test-only",
+        api_key: "sk-test-only",
+    }
+    assert dual.has_gemini_key() && dual.has_openai_key() && dual.has_any_key() && dual.has_active_key()
+
+    provide { duckdb.Native, std.sys.Host, MockLunaBriefOk } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let ov = ws.build_instant_overview(meta.id)?
+        let ins = discover_insights(mut ws, meta.clone())
+
+        // Local deterministic fallback (no OpenAI key)
+        let local_b = summarize_dataset_brief(AiConfig {}, meta.clone(), ov.clone(), ins)
+        assert local_b.backend == "local" && local_b.latency_ms == 0u64 && local_b.audit is .None
+        assert local_b.summary.contains("gapminder.csv")
+        assert local_b.summary.contains("${meta.row_count}")
+        assert !local_b.caveat.is_empty()
+
+        // Online gpt-6-luna brief via mocked /v1/responses
+        let online_b = summarize_dataset_brief(dual, meta, ov, ins)
+        assert online_b.backend == "gpt-6-luna"
+        assert online_b.latency_ms == 84u64
+        assert online_b.summary.contains("life expectancy")
+        assert online_b.caveat.contains("outliers")
+        assert online_b.audit is .Some(a) && a.model == "gpt-6-luna" && a.endpoint == "/v1/responses" && a.latency_ms == 84u64
+    }
+}
+
+test "plan_or_answer_online dual-key hybrid routes charts to Gemini and questions to grounded gpt-6-luna" {
+    let dual_cfg = AiConfig {
+        provider: .Gemini,
+        enabled: true,
+        gemini_api_key: "gm-test-only",
+        api_key: "sk-test-only",
+    }
+    let ctx = ConversationContext.new()
+    ctx.push("user", "prior turn one", "continent x life_exp")
+    ctx.push("assistant", "prior assistant reply", "continent x life_exp")
+
+    provide { duckdb.Native, std.sys.Host, MockDualKeyChartOnly } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let ov = ws.build_instant_overview(meta.id)?
+        let ins = discover_insights(mut ws, meta.clone())
+        let chart_q = engine.AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "continent",
+            y_axis_keys: ["life_exp"],
+            aggregation: .Mean,
+            chart_type: .Bar,
+        }
+        let ch = ws.aggregate(chart_q.clone())?
+
+        let planned = plan_or_answer_online(
+            dual_cfg.clone(), meta, "average life expectancy by continent",
+            .Some(chart_q), .Some(ch), ov.stats, ins, [], ctx.clone(),
+        )
+        assert planned.backend == "gemini-decision-2"
+        assert planned.llm_answer is .None
+        assert planned.command is .SetQuery(q) && q.x_axis_key == "continent" && q.y_axis_keys[0] == "life_exp"
+    }
+
+    provide { duckdb.Native, std.sys.Host, MockDualKeyAskLlm } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let ov = ws.build_instant_overview(meta.id)?
+        let ins = discover_insights(mut ws, meta.clone())
+        let chart_q = engine.AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "continent",
+            y_axis_keys: ["life_exp"],
+            aggregation: .Mean,
+            chart_type: .Bar,
+        }
+        let ch = ws.aggregate(chart_q.clone())?
+
+        let planned = plan_or_answer_online(
+            dual_cfg, meta, "why did Oceania lead?",
+            .Some(chart_q), .Some(ch), ov.stats, ins, [], ctx.clone(),
+        )
+        assert planned.intent == .AskLlm
+        assert planned.command is .ExplainOnly
+        assert planned.backend == "gpt-6-luna"
+        assert planned.audit is .Some(a) && a.endpoint == "/v1/responses" && a.model == "gpt-6-luna" && a.latency_ms == 112u64
+        let .Some(la) = planned.llm_answer else { assert false; return }
+        assert !la.is_offline_fallback
+        assert la.model == "gpt-6-luna"
+        assert la.latency_ms == 112u64
+        assert la.answer.contains("Oceania")
+        assert la.suggested_prompt == "Life expectancy over time by continent"
+    }
+
+    // Offline general question routes cleanly to grounded local LlmAnswer fallback
+    provide { duckdb.Native, std.sys.Host, MockOfflineError } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let ov = ws.build_instant_overview(meta.id)?
+        let ins = discover_insights(mut ws, meta.clone())
+        let ch = ws.aggregate(ov.query.clone())?
+        let off = plan_or_answer_online(
+            AiConfig {}, meta, "what is this dataset?",
+            .Some(ov.query.clone()), .Some(ch), ov.stats, ins, [], ctx,
+        )
+        assert off.intent == .AskLlm
+        assert off.command is .ExplainOnly
+        assert off.backend == "local"
+        let .Some(la) = off.llm_answer else { assert false; return }
+        assert la.is_offline_fallback
+        assert la.answer.contains("OpenAI API key")
+    }
+}

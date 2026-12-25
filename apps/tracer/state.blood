@@ -38,6 +38,7 @@ pub enum PopoverKind {
 pub struct TracerPrefs {
     pub onboarding_dismissed: bool = false
     pub dark_mode: bool = true
+    pub auto_brief: bool = true
 }
 
 /// Per-dataset open tab state so switching tabs restores the exact chart, filters, scroll, and undo history.
@@ -59,6 +60,11 @@ pub struct DatasetTabState {
     pub follow_ups: Vec<str> = []
     pub chart_gen: u64 = 1u64
     pub table_offset_row: u64 = 0u64
+    pub brief: Option<ai.DatasetBrief> = .None
+    pub brief_loading: bool = false
+    pub brief_seen: bool = false
+    pub conversation: ai.ConversationContext = ai.ConversationContext.new()
+    pub active_answer: Option<ai.LlmAnswer> = .None
 }
 
 pub struct LensSnapshot {
@@ -211,6 +217,14 @@ pub enum Msg {
     PromptFocusChanged(bool)
     SubmitPrompt
     RunFollowUp(str)
+    DismissAnswer
+    ApplySuggestedPrompt(str)
+
+    // Instant dataset brief (auto-tuck into info pill)
+    ToggleBrief
+    CloseBrief
+    AutoTuckBrief
+    EndBriefPulse
 
     // Export menu
     ExportSvg
@@ -228,6 +242,7 @@ pub enum Msg {
     SetAiProvider(ai.AiProvider)
     SetModelTier(ai.ModelTier)
     ToggleSendSamples
+    ToggleAutoBrief
 
     // System wake / background workers / drag-drop / toast / lighting & motion
     WindowChanged(ui.WindowInfo)
@@ -276,6 +291,12 @@ pub struct AppState {
     pub prompt_focused: bool = false
     pub ai_busy: bool = false
 
+    // Instant dataset brief & auto-tuck pulse
+    pub brief_open: bool = false
+    pub brief_tuck_until_ns: u64 = 0u64
+    pub brief_pulse_until_ns: u64 = 0u64
+    pub brief_gen: u64 = 0u64
+
     // Onboarding & Settings modals
     pub onboarding_open: bool = false
     pub onboarding_key_text: str = ""
@@ -311,10 +332,10 @@ pub struct AppState {
     // Cursor-reactive studio light rig, smooth physical chart morphing, sidebar & hover springs
     pub light_rig: LightRig = LightRig.new()
     pub chart_morph: ChartMorph = ChartMorph.new()
-    pub sidebar_w: Spring1D = Spring1D { value: 220.0, target: 220.0, velocity: 0.0, stiffness: 360.0, damping: 36.0 }
-    pub hover_t: Spring1D = Spring1D { value: 0.0, target: 0.0, velocity: 0.0, stiffness: 320.0, damping: 30.0 }
-    pub tip_x: Spring1D = Spring1D { value: 0.0, target: 0.0, velocity: 0.0, stiffness: 300.0, damping: 28.0 }
-    pub tip_y: Spring1D = Spring1D { value: 0.0, target: 0.0, velocity: 0.0, stiffness: 300.0, damping: 28.0 }
+    pub sidebar_w: Spring1D = Spring1D.with_duration(220.0, 0.11)
+    pub hover_t: Spring1D = Spring1D.with_duration(0.0, 0.10)
+    pub tip_x: Spring1D = Spring1D.with_duration(0.0, 0.10)
+    pub tip_y: Spring1D = Spring1D.with_duration(0.0, 0.10)
     pub last_pointer_cell_x: i32 = -1
     pub last_pointer_cell_y: i32 = -1
     pub shader_installed: bool = false
@@ -374,6 +395,7 @@ pub fn AppState.sync_reduce_motion(mut s: AppState, reduce: bool) {
         s.chart_morph.progress.snap(1.0)
         s.chart_morph.active = false
         s.chart_morph.baseline_grow = false
+        s.chart_morph.cross_fade = false
         s.sidebar_w.snap(if s.sidebar_open { SIDEBAR_W } else { 0.0 })
         s.hover_t.snap(if s.hover_point is .Some(_) { 1.0 } else { 0.0 })
         s.tip_x.snap(s.hover_anchor_x)
@@ -600,6 +622,8 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             invalidate_inflight(mut s)
             let cols: Vec<str> = []
             for c in meta.columns { cols.push(c.key.clone()) }
+            let local_brief = ai.summarize_dataset_brief_local(meta.clone(), overview.clone(), insights.view_of())
+            let want_online_brief = s.ai_config.enabled && s.ai_config.auto_brief && s.ai_config.has_openai_key()
             let tab = DatasetTabState {
                 meta: meta.clone(),
                 overview: overview.clone(),
@@ -608,7 +632,7 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
                 active_filters: [],
                 active_kpis: overview.stats.clone(),
                 recent_turns: [],
-                insights: move insights,
+                insights: insights.clone(),
                 lens_caption: "",
                 lens_backend: "local",
                 past: [],
@@ -618,6 +642,11 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
                 follow_ups: overview.follow_ups.clone(),
                 chart_gen: 1u64,
                 table_offset_row: 0u64,
+                brief: .Some(move local_brief),
+                brief_loading: want_online_brief,
+                brief_seen: false,
+                conversation: ai.ConversationContext.new(),
+                active_answer: .None,
             }
             s.tabs.push(move tab)
             let new_idx = s.tabs.len() - 1u64
@@ -633,6 +662,27 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             s.table_cache.reset(meta.id.clone(), meta.row_count, cols)
             if move table_page is .Some(pg) {
                 s.table_cache.apply_page(move pg)
+            }
+            if want_online_brief {
+                let bgen = s.alloc_gen()
+                s.brief_gen = bgen
+                s.brief_open = false
+                s.brief_tuck_until_ns = 0u64
+                queue_ai(mut s, .SummarizeDataset {
+                    gen: bgen,
+                    cfg: s.ai_config.clone(),
+                    meta: meta.clone(),
+                    overview: overview.clone(),
+                    insights: move insights,
+                })
+            } else if s.ai_config.auto_brief && !s.tabs[new_idx].brief_seen && s.now_ns > 0u64 {
+                s.tabs[new_idx].brief_seen = true
+                s.brief_open = true
+                s.brief_tuck_until_ns = s.now_ns + 5_000_000_000u64
+                s.brief_pulse_until_ns = 0u64
+            } else {
+                s.brief_open = false
+                s.brief_tuck_until_ns = 0u64
             }
             s.show_toast("Opened ${meta.name} (${format_shape_compact(meta.row_count, meta.columns.len())})", false)
             s.bump_rev()
@@ -731,6 +781,30 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             apply_planned_answer(mut s, move answer)
             s.bump_rev()
         }
+        .BriefReady { gen, dataset_id, brief } => {
+            let _ = gen
+            if s.pending_ai_count > 0u64 { s.pending_ai_count -= 1u64 }
+            if brief.audit is .Some(_) {
+                s.ai_calls_count += 1u64
+            }
+            let found_idx: Option<u64> = .None
+            for i in 0..s.tabs.len() {
+                if s.tabs[i].meta.id == dataset_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(ti) = found_idx else { return }
+            s.tabs[ti].brief = .Some(brief.clone())
+            s.tabs[ti].brief_loading = false
+            if s.active_idx is .Some(ai) && ai == ti && !s.tabs[ti].brief_seen {
+                s.tabs[ti].brief_seen = true
+                s.brief_open = true
+                s.brief_tuck_until_ns = if s.now_ns > 0u64 { s.now_ns + 5_500_000_000u64 } else { 0u64 }
+                s.brief_pulse_until_ns = 0u64
+            }
+            s.bump_rev()
+        }
     }
 }
 
@@ -741,7 +815,28 @@ pub fn apply_planned_answer(mut s: AppState, move ans: ai.PlannedAnswer) {
     if ans.command is .SetQuery(qcheck) && !qcheck.dataset_id.is_empty() && qcheck.dataset_id != s.tabs[idx].meta.id {
         return
     }
+
+    // Inline LLM Answer Card path — never mutates the active chart or DuckDB query!
+    if move ans.llm_answer is .Some(la) {
+        s.tabs[idx].active_answer = .Some(la.clone())
+        s.tabs[idx].lens_caption = ""
+        s.tabs[idx].lens_backend = ans.backend.clone()
+        s.tabs[idx].conversation.push("assistant", la.answer.clone(), "")
+        s.tabs[idx].conversation.compact_if_needed(12000u64)
+        push_recent_turn(mut s.tabs[idx], la.answer.clone())
+        if !ans.follow_ups.is_empty() {
+            let fups: Vec<str> = []
+            for i in 0..ans.follow_ups.len() {
+                if i >= 3u64 { break }
+                fups.push(ans.follow_ups[i].clone())
+            }
+            s.tabs[idx].follow_ups = move fups
+        }
+        return
+    }
+
     let prev_view = s.view_mode
+    s.tabs[idx].active_answer = .None
 
     if !(ans.command is .ExplainOnly) {
         let snap = LensSnapshot {
@@ -758,6 +853,8 @@ pub fn apply_planned_answer(mut s: AppState, move ans: ai.PlannedAnswer) {
     s.tabs[idx].lens_caption = ans.caption.clone()
     s.tabs[idx].lens_backend = ans.backend.clone()
     if !ans.caption.is_empty() {
+        s.tabs[idx].conversation.push("assistant", ans.caption.clone(), "")
+        s.tabs[idx].conversation.compact_if_needed(12000u64)
         push_recent_turn(mut s.tabs[idx], ans.caption.clone())
     }
     if !ans.follow_ups.is_empty() {
@@ -862,8 +959,9 @@ pub fn handle_msg(
         && !(msg is .OnboardingKeyChanged(_))
         && !(msg is .SettingsKeyChanged(_))
         && !(msg is .WindowChanged(_))
+        && !(msg is .EndBriefPulse)
     if pulse_slab {
-        s.pulse_ui_anim(340u64)
+        s.pulse_ui_anim(160u64)
     }
     match move msg {
         .Noop => {}
@@ -929,6 +1027,8 @@ pub fn handle_msg(
                 s.hover_t.snap(0.0)
                 s.drilldown_open = false
                 s.drilldown_scroll_y = 0.0
+                s.brief_open = false
+                s.brief_tuck_until_ns = 0u64
                 if s.view_mode == .Table {
                     sync_table_cache_for_tab(mut s, idx)
                 }
@@ -1018,6 +1118,14 @@ pub fn handle_msg(
                 s.drilldown_open = false
             } else if s.onboarding_open {
                 s.onboarding_open = false
+            } else {
+                if s.brief_open {
+                    s.brief_open = false
+                    s.brief_tuck_until_ns = 0u64
+                }
+                if s.active_idx is .Some(idx) && idx < s.tabs.len() {
+                    s.tabs[idx].active_answer = .None
+                }
             }
             s.prompt_focused = false
             s.bump_rev()
@@ -1430,6 +1538,51 @@ pub fn handle_msg(
         .RunFollowUp(text) => {
             submit_prompt_text(mut s, text)
         }
+        .DismissAnswer => {
+            if s.active_idx is .Some(idx) && idx < s.tabs.len() {
+                s.tabs[idx].active_answer = .None
+                s.bump_rev()
+            }
+        }
+        .ApplySuggestedPrompt(text) => {
+            if s.active_idx is .Some(idx) && idx < s.tabs.len() {
+                s.tabs[idx].active_answer = .None
+            }
+            submit_prompt_text(mut s, text)
+        }
+
+        // Instant dataset brief card (auto-tuck into header info button)
+        .ToggleBrief => {
+            s.active_popover = .None
+            s.brief_open = !s.brief_open
+            s.brief_tuck_until_ns = 0u64
+            if s.brief_open {
+                s.brief_pulse_until_ns = 0u64
+            }
+            s.bump_rev()
+        }
+        .CloseBrief => {
+            if s.brief_open {
+                s.brief_open = false
+                s.brief_tuck_until_ns = 0u64
+                s.brief_pulse_until_ns = if s.now_ns > 0u64 { s.now_ns + 450_000_000u64 } else { 0u64 }
+                s.bump_rev()
+            }
+        }
+        .AutoTuckBrief => {
+            if s.brief_open {
+                s.brief_open = false
+                s.brief_tuck_until_ns = 0u64
+                s.brief_pulse_until_ns = if s.now_ns > 0u64 { s.now_ns + 450_000_000u64 } else { 0u64 }
+                s.bump_rev()
+            }
+        }
+        .EndBriefPulse => {
+            if s.brief_pulse_until_ns > 0u64 {
+                s.brief_pulse_until_ns = 0u64
+                s.bump_rev()
+            }
+        }
 
         // Exporters
         .ExportSvg => {
@@ -1551,15 +1704,14 @@ pub fn handle_msg(
                 s.ai_config.api_key = ""
                 s.api_key_saved = false
             }
-            s.ai_config.enabled = false
+            s.ai_config.enabled = s.has_any_api_key()
             s.settings_key_text = ""
-            s.show_toast("Removed API key from Keychain — running offline", false)
+            s.show_toast(if s.ai_config.enabled { "Removed key — other saved provider remains active" } else { "Removed API key from Keychain — running offline" }, false)
             s.bump_rev()
         }
         .ToggleAiEnabled => {
-            let is_gemini = s.ai_config.provider == .Gemini
-            if !s.active_provider_key_saved() {
-                s.show_toast(if is_gemini { "Add a Gemini API key to enable Decisions 2" } else { "Add an OpenAI API key to enable AI queries" }, true)
+            if !s.has_any_api_key() {
+                s.show_toast("Add a Gemini or OpenAI API key to enable AI", true)
             } else {
                 s.ai_config.enabled = !s.ai_config.enabled
                 s.show_toast(if s.ai_config.enabled { "AI routing enabled" } else { "Offline local mode active" }, false)
@@ -1570,7 +1722,7 @@ pub fn handle_msg(
             if s.ai_config.provider != provider {
                 s.ai_config.provider = provider
                 s.settings_key_text = ""
-                s.ai_config.enabled = s.active_provider_key_saved()
+                s.ai_config.enabled = s.has_any_api_key()
                 s.show_toast(if provider == .Gemini { "Provider: Gemini Decisions 2" } else { "Provider: OpenAI" }, false)
                 s.bump_rev()
             }
@@ -1582,6 +1734,12 @@ pub fn handle_msg(
         }
         .ToggleSendSamples => {
             s.ai_config.send_sample_rows = !s.ai_config.send_sample_rows
+            s.bump_rev()
+        }
+        .ToggleAutoBrief => {
+            s.ai_config.auto_brief = !s.ai_config.auto_brief
+            s.prefs.auto_brief = s.ai_config.auto_brief
+            save_prefs(s.prefs)
             s.bump_rev()
         }
 
@@ -1626,6 +1784,45 @@ pub fn handle_msg(
     }
 }
 
+priv fn build_local_llm_answer(tab: DatasetTabState, question: str) -> ai.LlmAnswer {
+    let parts: Vec<str> = []
+    if tab.brief is .Some(br) {
+        if !br.summary.trim().is_empty() {
+            parts.push(br.summary.trim())
+        }
+        if !br.caveat.trim().is_empty() {
+            parts.push(br.caveat.trim())
+        }
+    }
+    if parts.is_empty() && !tab.overview.headline_insight.trim().is_empty() {
+        parts.push(tab.overview.headline_insight.trim())
+    }
+    if !tab.active_kpis.is_empty() {
+        let k_out = std.bytes.Bytes.with_capacity(128)
+        let k_max = if tab.active_kpis.len() > 4u64 { 4u64 } else { tab.active_kpis.len() }
+        for i in 0..k_max {
+            if i > 0u64 { k_out.push_str(" · ") }
+            k_out.push_str("${tab.active_kpis[i].label}: ${tab.active_kpis[i].formatted}")
+        }
+        parts.push("Current KPIs — ${k_out.to_str() ?? ""}.")
+    }
+    if !tab.insights.is_empty() {
+        parts.push("Top insight: ${tab.insights[0].detail}")
+    }
+    if parts.is_empty() {
+        parts.push("Loaded ${tab.meta.name} with ${tab.meta.row_count} rows across ${tab.meta.columns.len()} columns.")
+    }
+    let suggested = if !tab.follow_ups.is_empty() { tab.follow_ups[0].clone() } else { "" }
+    ai.LlmAnswer {
+        question: question.clone(),
+        answer: std.text.join(parts, " "),
+        suggested_prompt: suggested,
+        model: "local",
+        latency_ms: 0u64,
+        is_offline_fallback: true,
+    }
+}
+
 priv fn submit_prompt_text(mut s: AppState, prompt: str) {
     let .Some(idx) = s.active_idx else {
         s.show_toast("Open a dataset first (⌘O)", true)
@@ -1636,10 +1833,12 @@ priv fn submit_prompt_text(mut s: AppState, prompt: str) {
     let meta = s.tabs[idx].meta.clone()
     let cur_q = s.tabs[idx].current_query.clone()
     let filters = s.tabs[idx].active_filters.clone()
-    let turns = s.tabs[idx].recent_turns.clone()
+    let view_summary = friendly_chart_title(meta, cur_q)
+    s.tabs[idx].conversation.push("user", prompt, view_summary)
+    s.tabs[idx].conversation.compact_if_needed(12000u64)
     push_recent_turn(mut s.tabs[idx], "User: ${prompt}")
 
-    if s.ai_config.enabled && s.ai_config.has_active_key() {
+    if s.ai_config.enabled && s.ai_config.has_any_key() {
         let gen = s.alloc_gen()
         s.ai_gen = gen
         s.ai_busy = true
@@ -1651,18 +1850,39 @@ priv fn submit_prompt_text(mut s: AppState, prompt: str) {
             meta,
             prompt: prompt.clone(),
             current_query: .Some(move cur_q),
+            current_chart: s.tabs[idx].current_chart.clone(),
+            current_kpis: s.tabs[idx].active_kpis.clone(),
+            insights: s.tabs[idx].insights.clone(),
             active_filters: move filters,
-            recent_turns: move turns,
+            ctx: s.tabs[idx].conversation.clone(),
         })
     } else {
-        let ans = ai.plan_lens_local(meta, prompt, .Some(move cur_q), filters)
-        apply_planned_answer(mut s, move ans)
-        s.bump_rev()
+        let qlo = ai.to_lower_ascii(prompt.trim())
+        if ai.is_general_question_prompt(meta.clone(), qlo) {
+            let la = build_local_llm_answer(s.tabs[idx], prompt)
+            let ans = ai.PlannedAnswer {
+                intent: .AskLlm,
+                command: .ExplainOnly,
+                query: .Some(move cur_q),
+                caption: "",
+                follow_ups: s.tabs[idx].follow_ups.clone(),
+                backend: "local",
+                audit: .None,
+                llm_answer: .Some(move la),
+            }
+            apply_planned_answer(mut s, move ans)
+            s.bump_rev()
+        } else {
+            let ans = ai.plan_lens_local(meta, prompt, .Some(move cur_q), filters)
+            apply_planned_answer(mut s, move ans)
+            s.bump_rev()
+        }
     }
 }
 
 /// Hydrate Keychain API keys safely on desktop startup (never prints/overwrites either key).
 pub fn hydrate_keychain(mut s: AppState) needs { ui.desktop.CredentialHost } {
+    s.ai_config.auto_brief = s.prefs.auto_brief
     let gres = try ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, KEYCHAIN_GEMINI_ACCOUNT)
     if gres is .Ok(gbytes) {
         let gkey = (std.text.from_utf8(gbytes) ?? "").trim()
@@ -1689,11 +1909,16 @@ pub fn hydrate_keychain(mut s: AppState) needs { ui.desktop.CredentialHost } {
 }
 
 /// Load preferences JSON from `~/.tracer/prefs.json` (never uses SQLite).
+/// Preserves `auto_brief = true` when upgrading older prefs files that predate the field.
 pub fn load_prefs() -> TracerPrefs needs { std.sys.Fs, std.sys.Env } {
     let path = prefs_file_path()
     if path.is_empty() { return TracerPrefs {} }
     let text = std.sys.Fs.read_text(path) catch { _ => return TracerPrefs {} }
-    std.json.decode<TracerPrefs>(text) catch { _ => TracerPrefs {} }
+    let prefs = std.json.decode<TracerPrefs>(text) catch { _ => return TracerPrefs {} }
+    if !text.contains("\"auto_brief\"") {
+        prefs.auto_brief = true
+    }
+    prefs
 }
 
 /// Persist preferences JSON to `~/.tracer/prefs.json`.

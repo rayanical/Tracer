@@ -23,6 +23,7 @@ pub enum IntentKind {
     ShowChart
     ResetView
     ExplainView
+    AskLlm
 }
 
 /// Actionable mutation applied directly to the active dataset lens.
@@ -55,11 +56,24 @@ pub struct AiConfig {
     pub api_key: str = ""
     pub base_url: str = "https://api.openai.com"
     pub decisions_model: str = "gpt-6-luna"
-    pub responses_tier: ModelTier = .Sol
+    pub responses_tier: ModelTier = .Luna
+    pub auto_brief: bool = true
     pub timeout_ms: u64 = 15000
     pub share_training_data: bool = false
     pub send_sample_rows: bool = false
     pub max_sample_rows: u64 = 5
+}
+
+pub fn AiConfig.has_openai_key(cfg: AiConfig) -> bool {
+    !cfg.api_key.is_empty()
+}
+
+pub fn AiConfig.has_gemini_key(cfg: AiConfig) -> bool {
+    !cfg.gemini_api_key.is_empty()
+}
+
+pub fn AiConfig.has_any_key(cfg: AiConfig) -> bool {
+    !cfg.gemini_api_key.is_empty() || !cfg.api_key.is_empty()
 }
 
 pub fn AiConfig.has_active_key(cfg: AiConfig) -> bool {
@@ -67,6 +81,112 @@ pub fn AiConfig.has_active_key(cfg: AiConfig) -> bool {
         .Gemini => !cfg.gemini_api_key.is_empty()
         .OpenAI => !cfg.api_key.is_empty()
     }
+}
+
+@derive(std.Json)
+pub struct ChatTurn {
+    pub role: str
+    pub content: str
+    pub view_context: str = ""
+}
+
+@derive(std.Json)
+pub struct ConversationContext {
+    pub summary: str = ""
+    pub turns: Vec<ChatTurn> = []
+}
+
+pub fn ConversationContext.new() -> ConversationContext {
+    ConversationContext {}
+}
+
+pub fn ConversationContext.push(mut ctx: ConversationContext, role: str, content: str, view_context: str) {
+    let clean = content.trim()
+    if clean.is_empty() { return }
+    ctx.turns.push(ChatTurn {
+        role: role.clone(),
+        content: clean,
+        view_context: view_context.trim(),
+    })
+}
+
+pub fn ConversationContext.clear(mut ctx: ConversationContext) {
+    ctx.summary = ""
+    ctx.turns.clear()
+}
+
+pub fn ConversationContext.estimate_tokens(ctx: ConversationContext) -> u64 {
+    let total: u64 = if !ctx.summary.is_empty() {
+        (ctx.summary.len() + 3u64) / 4u64 + 6u64
+    } else {
+        0u64
+    }
+    for t in ctx.turns {
+        total += (t.content.len() + t.view_context.len() + 3u64) / 4u64 + 5u64
+    }
+    total
+}
+
+/// Compact oldest turns into a rolling summary only when estimated tokens exceed `max_tokens`.
+pub fn ConversationContext.compact_if_needed(mut ctx: ConversationContext, max_tokens: u64) {
+    let max_summary_bytes: u64 = 1600u64
+    while ctx.estimate_tokens() > max_tokens && ctx.turns.len() > 2u64 {
+        let oldest = ctx.turns[0].clone()
+        ctx.turns.drop_front(1u64)
+        let role_tag = if oldest.role == "assistant" { "Assistant" } else { "User" }
+        let single_line = oldest.content.replace("\n", " ")
+        let snippet = if single_line.len() > 140u64 {
+            "${single_line[0..single_line.floor_char_boundary(137u64)]}..."
+        } else {
+            single_line
+        }
+        let line = if oldest.view_context.is_empty() {
+            "${role_tag}: ${snippet}"
+        } else {
+            "${role_tag} [${oldest.view_context}]: ${snippet}"
+        }
+        if ctx.summary.is_empty() {
+            ctx.summary = line
+        } else {
+            let combined = "${ctx.summary}\n${line}"
+            if combined.len() > max_summary_bytes {
+                let drop_from = combined.len() - max_summary_bytes
+                let safe_start = combined.floor_char_boundary(drop_from)
+                let bytes = std.bytes.of_str(combined)
+                let cut = safe_start
+                while cut < bytes.len() && bytes[cut] != 10u8 {
+                    cut += 1u64
+                }
+                if cut + 1u64 < bytes.len() {
+                    ctx.summary = combined[(cut + 1u64)..combined.len()].clone()
+                } else {
+                    ctx.summary = combined[safe_start..combined.len()].clone()
+                }
+            } else {
+                ctx.summary = combined
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct DatasetBrief {
+    pub dataset_id: str
+    pub summary: str
+    pub caveat: str = ""
+    pub backend: str = "local"
+    pub latency_ms: u64 = 0
+    pub audit: Option<PayloadAuditEntry> = .None
+}
+
+@derive(std.Json)
+pub struct LlmAnswer {
+    pub question: str
+    pub answer: str
+    pub suggested_prompt: str = ""
+    pub model: str = "gpt-6-luna"
+    pub latency_ms: u64 = 0
+    pub is_offline_fallback: bool = false
 }
 
 @derive(std.Json)
@@ -97,8 +217,9 @@ pub struct PlannedAnswer {
     pub query: Option<engine.AggregateQuery> = .None
     pub caption: str = ""
     pub follow_ups: Vec<str> = []
-    pub backend: str = "local"   // "local" | "gemini-decision-2" | "decisions" | "responses"
+    pub backend: str = "local"   // "local" | "gemini-decision-2" | "decisions" | "responses" | "gpt-6-luna"
     pub audit: Option<PayloadAuditEntry> = .None
+    pub llm_answer: Option<LlmAnswer> = .None
 }
 
 pub fn model_id(tier: ModelTier) -> str {

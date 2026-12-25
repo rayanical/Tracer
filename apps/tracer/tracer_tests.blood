@@ -405,16 +405,17 @@ test "Wave B regressions: background close, stale dataset_id rejection, reactive
         let _ = s.tip_x.step(0.016)
         assert s.tip_x.value > 150.0 && s.tip_x.value < 320.0
 
-        // 8. ChartMorph baseline_grow on incompatible Bar <-> Line switch
+        // 8. ChartMorph cross_fade on incompatible Bar <-> Line switch
         let bar_ch = engine.AggregateResult { dataset_id: "d", chart_type: .Bar, points: [engine.ChartPoint { label: "A", values: [10.0] }] }
         let line_ch = engine.AggregateResult { dataset_id: "d", chart_type: .Line, points: [engine.ChartPoint { label: "A", values: [20.0] }] }
         let cm = ChartMorph.new()
         assert !cm.is_sampling()
         cm.begin(.Some(bar_ch), line_ch.clone(), false)
-        assert cm.active && cm.baseline_grow && cm.is_sampling()
+        assert cm.active && !cm.baseline_grow && cm.cross_fade && !cm.is_sampling()
         let _ = cm.step(0.016)
+        assert cm.fade_alpha() >= CROSSFADE_MIN_ALPHA && cm.fade_alpha() < 1.0
         let mid_l = cm.sample(line_ch.clone())
-        assert mid_l.points[0].values[0] > 0.0 && mid_l.points[0].values[0] < 20.0
+        assert mid_l.points[0].values[0] == 20.0
     }
 }
 
@@ -513,19 +514,21 @@ test "Spring1D, LightRig sleep/blur/reduce_motion, and ChartMorph label interpol
     assert steps > 0u64 && steps < 180u64
     assert (sp.value - 1.0).abs() < 0.002
 
-    // 2. LightRig cursor damping, blur sleep, 25s idle sleep, and reduce_motion snap
+    // 2. LightRig cursor damping, calm at rest (no idle ambient drift), and reduce_motion snap
     let t0: u64 = 1_000_000_000u64
     let rig = LightRig.new_at(t0)
-    assert rig.needs_ambient_tick(t0 + 1_000_000_000u64)
+    assert !rig.needs_ambient_tick(t0 + 1_000_000_000u64)
     assert !rig.needs_ambient_tick(t0 + AMBIENT_IDLE_SLEEP_NS + 1_000u64)
+    assert rig.recommended_wait_ms(t0 + 1_000_000_000u64) == 0u64
 
     rig.on_focus(false, t0 + 2_000_000_000u64)
     assert !rig.needs_ambient_tick(t0 + 2_000_000_000u64)
     rig.on_focus(true, t0 + 3_000_000_000u64)
-    assert rig.needs_ambient_tick(t0 + 3_000_000_000u64)
+    assert !rig.needs_ambient_tick(t0 + 3_000_000_000u64)
 
     rig.on_pointer(0.20, 0.80, t0 + 4_000_000_000u64)
     assert rig.needs_fast_frames()
+    assert rig.recommended_wait_ms(t0 + 4_000_000_000u64) == 16u64
     let moved = rig.step(t0 + 4_016_000_000u64)
     assert moved
     assert rig.cursor_x.value < LIGHT_DEFAULT_X && rig.cursor_x.value > 0.20
@@ -575,4 +578,136 @@ test "Spring1D, LightRig sleep/blur/reduce_motion, and ChartMorph label interpol
     assert (settled.points[0].values[0] - 40.0).abs() < 0.0001
     assert (settled.points[1].values[0] - 30.0).abs() < 0.0001
     assert (settled.points[2].values[0] - 12.0).abs() < 0.0001
+}
+
+test "Dataset brief auto-tuck flow, inline gpt-6-luna Answer Card, conversation turns, and headless dark/light render" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        duckdb.Native,
+        MockDecisionsHttp,
+        ui.desktop.Host.Memory,
+        ui.desktop.CredentialHost.Memory,
+        ui.WindowHost,
+    } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+
+        let s = AppState { now_ns: 1_000_000_000u64 }
+        let cmds = ui.Cmds.new<Msg>()
+
+        // 1. ImportOk populates instant local brief and auto-opens with tuck deadline when now_ns > 0
+        handle_msg(mut s, .OpenSampleGapminder, mut cmds)
+        flush_db_sync(mut ws, mut s)
+        assert s.tabs.len() == 1
+        assert s.tabs[0].brief is .Some(lb) && lb.backend == "local" && !lb.summary.is_empty()
+        assert s.brief_open
+        assert s.brief_tuck_until_ns > s.now_ns
+
+        // 2. AutoTuckBrief closes brief and pulses info button
+        handle_msg(mut s, .AutoTuckBrief, mut cmds)
+        assert !s.brief_open
+        assert s.brief_tuck_until_ns == 0u64
+        assert s.brief_pulse_until_ns > s.now_ns
+
+        // 3. EndBriefPulse clears pulse cleanly
+        handle_msg(mut s, .EndBriefPulse, mut cmds)
+        assert s.brief_pulse_until_ns == 0u64
+
+        // 4. ToggleBrief reopens without auto-tuck deadline
+        handle_msg(mut s, .ToggleBrief, mut cmds)
+        assert s.brief_open
+        assert s.brief_tuck_until_ns == 0u64
+
+        // 5. BriefReady updates brief and opens when !brief_seen
+        s.tabs[0].brief_seen = false
+        s.brief_open = false
+        s.pending_ai_count = 1u64
+        apply_worker_event(mut s, .BriefReady {
+            gen: 1u64,
+            dataset_id: s.tabs[0].meta.id.clone(),
+            brief: ai.DatasetBrief {
+                dataset_id: s.tabs[0].meta.id.clone(),
+                summary: "Gapminder tracks global life expectancy and GDP per capita from 1952 to 2007.",
+                caveat: "No missing cells detected.",
+                backend: "gpt-6-luna",
+                latency_ms: 185u64,
+            },
+        })
+        assert s.tabs[0].brief is .Some(ob) && ob.backend == "gpt-6-luna"
+        assert s.brief_open
+        assert s.brief_tuck_until_ns > s.now_ns
+
+        // 6. AiPlanned with llm_answer displays inline Answer Card, preserves chart, records conversation turns
+        let chart_title_before = match s.active_chart() { .Some(c) => c.title.clone(), .None => "" }
+        s.tabs[0].conversation.push("user", "What stands out here?", chart_title_before.clone())
+        s.ai_gen = 2u64
+        s.pending_ai_count = 1u64
+        s.ai_busy = true
+        apply_worker_event(mut s, .AiPlanned {
+            gen: 2u64,
+            dataset_id: s.tabs[0].meta.id.clone(),
+            answer: ai.PlannedAnswer {
+                intent: .AskLlm,
+                command: .ExplainOnly,
+                caption: "",
+                backend: "gpt-6-luna",
+                llm_answer: .Some(ai.LlmAnswer {
+                    question: "What stands out here?",
+                    answer: "Life expectancy rose steadily across all continents, with Asia showing the largest gain since 1952.",
+                    suggested_prompt: "average life expectancy by continent",
+                    model: "gpt-6-luna",
+                    latency_ms: 210u64,
+                    is_offline_fallback: false,
+                }),
+            },
+        })
+        assert !s.ai_busy
+        assert s.tabs[0].active_answer is .Some(la) && la.model == "gpt-6-luna"
+        let chart_title_after = match s.active_chart() { .Some(c) => c.title.clone(), .None => "" }
+        assert chart_title_after == chart_title_before
+        assert s.tabs[0].conversation.turns.len() == 2u64
+
+        // 7. Render both brief_open and active_answer cleanly headless in dark & light themes
+        let scene = ui.Scene.open<Msg>(512u64, 1320.0, 840.0)
+        for dark in [true, false] {
+            s.dark_mode = dark
+            s.bump_rev()
+            let w = ui.Window.headless(if dark { .Dark } else { .Light })
+            let _ = scene.step_with(s, mut w, ui.OutlineText {}, draw_app)
+        }
+
+        // 8. DismissAnswer clears it; ApplySuggestedPrompt routes the follow-up cleanly
+        handle_msg(mut s, .DismissAnswer, mut cmds)
+        assert s.tabs[0].active_answer is .None
+        apply_worker_event(mut s, .AiPlanned {
+            gen: 3u64,
+            dataset_id: s.tabs[0].meta.id.clone(),
+            answer: ai.PlannedAnswer {
+                intent: .AskLlm,
+                command: .ExplainOnly,
+                backend: "gpt-6-luna",
+                llm_answer: .Some(ai.LlmAnswer {
+                    question: "Any outliers?",
+                    answer: "GDP per capita has high-income outliers.",
+                    suggested_prompt: "average life expectancy by continent",
+                    model: "gpt-6-luna",
+                    latency_ms: 190u64,
+                }),
+            },
+        })
+        assert s.tabs[0].active_answer is .Some(_)
+        handle_msg(mut s, .ApplySuggestedPrompt("average life expectancy by continent"), mut cmds)
+        flush_db_sync(mut ws, mut s)
+        assert s.tabs[0].active_answer is .None
+        assert s.active_query() is .Some(q) && q.x_axis_key == "continent"
+
+        // 9. ToggleAutoBrief updates both config and prefs (restore real user prefs afterward!)
+        let orig_prefs = load_prefs()
+        defer save_prefs(orig_prefs)
+        let prev_ab = s.ai_config.auto_brief
+        handle_msg(mut s, .ToggleAutoBrief, mut cmds)
+        assert s.ai_config.auto_brief != prev_ab
+        assert s.prefs.auto_brief == s.ai_config.auto_brief
+    }
 }

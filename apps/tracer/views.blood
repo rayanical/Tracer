@@ -184,9 +184,9 @@ priv fn modal_black_chrome_style(
     dy: f32,
 ) -> ui.StyleId {
     let bg = if is_dark {
-        ui.Color.srgb(11u8, 11u8, 14u8, 0.80)
+        ui.Color.srgb(11u8, 11u8, 14u8, 0.91)
     } else {
-        ui.Color.srgb(252u8, 252u8, 254u8, 0.86)
+        ui.Color.srgb(252u8, 252u8, 254u8, 0.94)
     }
     let border = if is_dark {
         ui.Color.srgb(52u8, 56u8, 66u8, 0.88)
@@ -258,7 +258,7 @@ priv fn draw_chrome_segments(
         glass: .Pill,
         glass_rim: .Some(rim_ruby_chrome_pill(lx, ly, phase, 1.0)),
         animate: true,
-        transition: .Curve(ui.motion.SNAP.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let idle_col = if is_dark { ui.Color.srgb(166u8, 170u8, 180u8, 1.0) } else { ui.Color.srgb(82u8, 88u8, 102u8, 1.0) }
     let idle_hover_col = if is_dark { ui.Color.srgb(240u8, 242u8, 246u8, 1.0) } else { ui.Color.srgb(17u8, 19u8, 24u8, 1.0) }
@@ -347,7 +347,7 @@ priv fn draw_chrome_switch(
         radius: 7.0,
         corners: .Circle,
         animate: true,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     v.row(key, ui.Box {
         w: .Fixed { pt: 40.0 },
@@ -389,10 +389,12 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         sidebar_stamp = fnv_mix(sidebar_stamp, s.tabs[ti].meta.columns.len())
     }
 
+    let brief_pulsing = s.brief_pulse_until_ns > 0u64 && s.brief_pulse_until_ns > s.now_ns
     let q_sbw = (s.sidebar_w.value * 2.0).to_u64() & 0x3FFu64
     let title_stamp: u64 = 14695981039346656037u64
     title_stamp = fnv_mix(title_stamp, base_flags)
     title_stamp = fnv_mix(title_stamp, if s.view_mode == .Table { 1u64 } else { 0u64 })
+    title_stamp = fnv_mix(title_stamp, (if s.brief_open { 4u64 } else { 0u64 }) | (if brief_pulsing { 8u64 } else { 0u64 }))
     title_stamp = fnv_mix(title_stamp, s.tabs.len())
     title_stamp = fnv_mix(title_stamp, s.active_idx ?? 9999u64)
     title_stamp = fnv_mix(title_stamp, q_sbw)
@@ -422,7 +424,8 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                 v.key(ui.KeyIn.Char { ch: 47u32 }, ui.Mods {}, .FocusPrompt)                        // '/'
             }
         }
-        if any_modal || s.active_popover != .None {
+        let has_active_answer = match s.active_tab() { .Some(t) => t.active_answer is .Some(_), .None => false }
+        if any_modal || s.active_popover != .None || s.brief_open || has_active_answer {
             v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModals)
         }
 
@@ -469,9 +472,15 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
 
                         // Follow-up suggestion strip (direct child of persistent `workspace_layer` -> parent_new == false!)
                         if s.prompt_focused && s.prompt_text.is_empty() && !tab.follow_ups.is_empty()
+                            && !(tab.active_answer is .Some(_))
                             && !s.drilldown_open && !s.settings_open && !s.onboarding_open && s.view_mode == .Chart
                         {
                             draw_followup_overlay(tab, mut v, pal, s.dark_mode, lx, ly, phase, pad_x)
+                        }
+
+                        // Inline Answer Card (direct child of persistent `workspace_layer`)
+                        if tab.active_answer is .Some(la) && !s.settings_open && !s.onboarding_open && !s.drilldown_open {
+                            draw_answer_card(s, la, mut v, pal, lx, ly, phase, pad_x)
                         }
                     }
                 }
@@ -497,6 +506,13 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                     _ => .Pass
                 }
             })
+        }
+
+        // Frosted Dataset Brief Card (auto-tuck into header `ⓘ`) — direct child of `app_root`!
+        if s.brief_open {
+            if s.active_tab() is .Some(btab) && btab.brief is .Some(br) {
+                draw_brief_card(s, btab, br, mut v, pal, lx, ly, phase, sb_w_cur)
+            }
         }
 
         // Frosted popovers (Chart Controls / Axis / Export / Point Actions) — direct children of `app_root`!
@@ -723,6 +739,34 @@ priv fn draw_titlebar(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, lx: f3
                 v.text("ds_name", truncate_middle_safe(tab.meta.name, 36u64), title_st)
                 v.spacer("meta_gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
                 v.text("ds_meta", format_shape_full(tab.meta.row_count, tab.meta.columns.len()), meta_st)
+
+                let brief_pulsing = s.brief_pulse_until_ns > 0u64 && s.brief_pulse_until_ns > s.now_ns
+                let brief_active = s.brief_open || brief_pulsing
+                let info_btn_st = if brief_active {
+                    ruby_chrome_pill_style(
+                        mut v,
+                        s.dark_mode,
+                        lx,
+                        ly,
+                        phase,
+                        if brief_pulsing { 1.35 } else { 1.05 },
+                        12.0,
+                        .Capsule,
+                        ui.Insets.all(0.0),
+                        ui.Font.body(),
+                    )
+                } else {
+                    icon_btn_st
+                }
+                let info_ic_col = if brief_active {
+                    ui.Color.srgb(255u8, 128u8, 124u8, 1.0)
+                } else {
+                    ic_col
+                }
+                v.row("brief_btn", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: info_btn_st }) { mut v =>
+                    v.system_symbol("ic", "info.circle", 14.0, 13.0, 1u8, .Color { color: info_ic_col })
+                }
+                v.on_click(.ToggleBrief)
             } else {
                 v.text("ds_name", "Tracer", title_st)
             }
@@ -834,8 +878,7 @@ priv fn draw_chart_workspace(
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        enter_dy: 6.0,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
 
     v.col("chart_workspace", ui.Box {
@@ -1125,8 +1168,7 @@ priv fn draw_followup_overlay(
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        enter_dy: 8.0,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let chip_st = v.style(ui.Style {
         bg: .Some(if is_dark { ui.Color.srgb(20u8, 21u8, 26u8, 0.90) } else { ui.Color.srgb(236u8, 238u8, 244u8, 0.95) }),
@@ -1205,8 +1247,7 @@ priv fn draw_table_workspace(
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        enter_dy: 6.0,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let hdr_bg_st = v.style(ui.Style {
         bg: .Some(if s.dark_mode { ui.Color.srgb(15u8, 16u8, 20u8, 0.98) } else { ui.Color.srgb(242u8, 244u8, 247u8, 0.98) }),
@@ -1473,7 +1514,7 @@ priv fn draw_active_popover(
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let pop_pos_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
@@ -1482,8 +1523,7 @@ priv fn draw_active_popover(
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        enter_dy: 8.0,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let panel_st = modal_black_chrome_style(
         mut v,
@@ -1749,7 +1789,7 @@ priv fn draw_drilldown_drawer(
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        transition: .Curve(ui.motion.GLIDE.enter),
+        transition: .Curve(ui.motion.LEAD.enter),
     })
     let pos_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
@@ -1758,8 +1798,7 @@ priv fn draw_drilldown_drawer(
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        enter_dy: 28.0,
-        transition: .Curve(ui.motion.GLIDE.enter),
+        transition: .Curve(ui.motion.LEAD.enter),
     })
     let sheet_st = modal_black_chrome_style(
         mut v,
@@ -1894,7 +1933,7 @@ priv fn draw_onboarding_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let pos_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
@@ -1903,8 +1942,7 @@ priv fn draw_onboarding_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        enter_dy: 10.0,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let modal_st = red_chrome_card_style(
         mut v,
@@ -1991,7 +2029,7 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let pos_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
@@ -2000,8 +2038,7 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        enter_dy: 10.0,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let modal_st = modal_black_chrome_style(
         mut v,
@@ -2096,6 +2133,14 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
                 })
             }
 
+            // Dual-key status summary (both keys work together seamlessly)
+            v.col("s_dual_keys", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let g_stat = if s.gemini_key_saved { "Saved" } else { "Not set" }
+                let o_stat = if s.api_key_saved { "Saved" } else { "Not set" }
+                v.text("dk_line", "Gemini Decisions 2: ${g_stat}  ·  OpenAI gpt-6-luna: ${o_stat}", mono_st)
+                v.text("dk_hint", "Gemini handles fast chart routing; OpenAI gpt-6-luna handles dataset briefs & Q&A.", muted_st)
+            }
+
             // Provider enable toggle & status
             v.row("s_ai_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 v.col("ai_lbl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -2143,6 +2188,15 @@ priv fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, 
                 }
             }
 
+            // Auto-brief toggle
+            v.row("s_brief", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.col("bl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("l", "Auto-brief datasets on open", lbl_st)
+                    v.text("d", "Shows a concise brief on drop, then tucks into ⓘ", muted_st)
+                }
+                draw_chrome_switch(mut v, "auto_brief_sw", s.ai_config.auto_brief, .ToggleAutoBrief, s.dark_mode, lx, ly, phase)
+            }
+
             // Sample-values privacy switch
             v.row("s_priv", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 v.col("pl", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -2175,8 +2229,7 @@ priv fn draw_toast_pill(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, lx: 
         animate: true,
         fade_enter: true,
         fade_exit: true,
-        enter_dy: -8.0,
-        transition: .Curve(ui.motion.SWIFT.enter),
+        transition: .Curve(ui.motion.INSTANT.enter),
     })
     let pill_st = black_chrome_style(
         mut v,
@@ -2200,5 +2253,207 @@ priv fn draw_toast_pill(s: AppState, mut v: ui.View<Msg>, pal: viz.Palette, lx: 
             v.text("msg", s.toast_msg, txt_st)
         }
         v.on_click(.DismissToast)
+    }
+}
+
+// ============================================================================
+// 12. Frosted Obsidian Dataset Brief Card (`Drop → Auto-Tuck into ⓘ`)
+// ============================================================================
+
+priv fn draw_brief_card(
+    s: AppState,
+    tab: DatasetTabState,
+    br: ai.DatasetBrief,
+    mut v: ui.View<Msg>,
+    pal: viz.Palette,
+    lx: f32,
+    ly: f32,
+    phase: f32,
+    sb_w_cur: f32,
+) {
+    let layer_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        overlay: true,
+        blocks_input: false,
+        animate: true,
+        fade_enter: true,
+        fade_exit: true,
+        transition: .Curve(ui.motion.INSTANT.enter),
+    })
+    let card_st = modal_black_chrome_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        ly,
+        phase,
+        14.0,
+        .None,
+        ui.Insets.all(16.0),
+        12.0,
+    )
+    let badge_st = v.style(ui.Style {
+        color: .Some(if s.dark_mode { ui.Color.srgb(255u8, 108u8, 104u8, 1.0) } else { ui_col(pal.accent) }),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+    })
+    let tuck_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.08) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.06) }),
+        radius: 6.0,
+        pad: ui.Insets.xy(7.0, 3.0),
+        color: .Some(ui_col(pal.text_muted)),
+        hover_color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(12.5, ui.FACE_LIGHT),
+    })
+    let caveat_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_muted)),
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_faint)),
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+    })
+    let line_st = v.style(ui.Style { bg: .Some(hairline_col(s.dark_mode)) })
+
+    let base_badge = if br.backend == "local" {
+        "Dataset Brief · Local"
+    } else {
+        "Dataset Brief · gpt-6-luna"
+    }
+    let badge_text = if tab.brief_loading { "${base_badge} · updating…" } else { base_badge }
+
+    v.col("brief_layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets { top: TITLEBAR_H + 8.0, right: 0.0, bottom: 0.0, left: sb_w_cur + 24.0 },
+        style: layer_st,
+    }) { mut v =>
+        v.col("brief_card", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.row("br_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.system_symbol("br_ic", "info.circle", 13.0, 12.0, 1u8, .Color { color: if s.dark_mode { ui.Color.srgb(255u8, 86u8, 84u8, 1.0) } else { ui_col(pal.accent) } })
+                v.text("br_badge", badge_text, badge_st)
+                v.space()
+                v.button_styled("br_tuck", "Tuck ✕", tuck_st, .CloseBrief)
+            }
+            v.text_box("br_sum", br.summary, .Fill, .Hug, body_st)
+            if !br.caveat.is_empty() {
+                v.text_box("br_cav", br.caveat, .Fill, .Hug, caveat_st)
+            }
+            v.rect("br_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+            v.text("br_hint", "Click ⓘ anytime to reopen · Esc", hint_st)
+        }
+    }
+}
+
+// ============================================================================
+// 13. Frosted Obsidian Inline Answer Card (`gpt-6-luna` & Offline Fallback)
+// ============================================================================
+
+priv fn draw_answer_card(
+    s: AppState,
+    la: ai.LlmAnswer,
+    mut v: ui.View<Msg>,
+    pal: viz.Palette,
+    lx: f32,
+    ly: f32,
+    phase: f32,
+    pad_x: f32,
+) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        overlay: true,
+        blocks_input: false,
+        animate: true,
+        fade_enter: true,
+        fade_exit: true,
+        transition: .Curve(ui.motion.LEAD.enter),
+    })
+    let card_st = modal_black_chrome_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        ly,
+        phase,
+        14.0,
+        .None,
+        ui.Insets.all(16.0),
+        14.0,
+    )
+    let q_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+    })
+    let badge_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_faint)),
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(13.0, ui.FACE_LIGHT),
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(ui_col(pal.text_faint)),
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(if s.dark_mode { ui.Color.srgb(255u8, 255u8, 255u8, 0.08) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.06) }),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 2.0),
+        color: .Some(ui_col(pal.text_muted)),
+        hover_color: .Some(ui_col(pal.text_primary)),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+    let suggest_st = ruby_chrome_pill_style(
+        mut v,
+        s.dark_mode,
+        lx,
+        ly,
+        phase,
+        0.98,
+        12.0,
+        .Capsule,
+        ui.Insets.xy(12.0, 5.0),
+        ui.Font.sized(11.5, ui.FACE_MEDIUM),
+    )
+    let line_st = v.style(ui.Style { bg: .Some(hairline_col(s.dark_mode)) })
+    let meta_badge = if la.is_offline_fallback {
+        "Offline summary"
+    } else {
+        "${la.model} · ${la.latency_ms}ms"
+    }
+
+    v.col("answer_overlay", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .End,
+        align: .Center,
+        pad: ui.Insets { top: 0.0, right: pad_x, bottom: 72.0, left: pad_x },
+        style: wrap_st,
+    }) { mut v =>
+        v.col("answer_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.row("ans_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.system_symbol("ans_ic", "sparkles", 13.5, 12.5, 1u8, .Color { color: if s.dark_mode { ui.Color.srgb(255u8, 86u8, 84u8, 1.0) } else { ui_col(pal.accent) } })
+                v.text_box("ans_q", "“${truncate_middle_safe(la.question, 68u64)}”", .Fill, .Hug, q_st)
+                v.text("ans_badge", meta_badge, badge_st)
+                v.button_styled("ans_close", "✕", close_st, .DismissAnswer)
+            }
+            v.scroll("ans_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 180.0 }) { mut v =>
+                v.text_box("ans_body", la.answer, .Fill, .Hug, body_st)
+            }
+            v.rect("ans_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+            v.row("ans_foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                if !la.suggested_prompt.is_empty() {
+                    v.button_styled("ans_sug", "Visualize: ${truncate_middle_safe(la.suggested_prompt, 44u64)} →", suggest_st, .ApplySuggestedPrompt(la.suggested_prompt.clone()))
+                }
+                v.space()
+                v.text("ans_esc", "Esc to dismiss", hint_st)
+            }
+        }
     }
 }

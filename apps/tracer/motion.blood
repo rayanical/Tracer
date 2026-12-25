@@ -1,13 +1,23 @@
 namespace tracer
 
-// Frame-rate-independent physical springs, cursor-reactive lighting rig, and smooth chart
-// morphing for Tracer's Obsidian, Black Chrome, Smoked Glass & Polished Red Chrome UI.
-// All motion types honor `reduce_motion` and sleep completely on idle/blur (0% idle GPU).
+// Raycast-crisp, critically-damped (zero-bounce) motion primitives backed by Blood's
+// built-in `ui.motion` library (`INSTANT`, `LEAD`, `Spring`, `Value`, `advance`),
+// cursor-reactive lighting rig (zero idle drift), and smooth chart morphing (130ms value
+// lerp on compatible switches, 95ms pure opacity cross-dissolve at full target geometry
+// on incompatible switches). All motion types honor `reduce_motion` and sleep at rest (0% idle GPU).
 
 pub const LIGHT_DEFAULT_X: f32 = 0.78
 pub const LIGHT_DEFAULT_Y: f32 = 0.25
 pub const AMBIENT_PERIOD_SEC: f32 = 20.0
 pub const AMBIENT_IDLE_SLEEP_NS: u64 = 25_000_000_000u64
+
+pub const RAYCAST_UI_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.11, bounce: 0.0 }
+pub const RAYCAST_CHART_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.13, bounce: 0.0 }
+pub const RAYCAST_LIGHT_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.12, bounce: 0.0 }
+pub const RAYCAST_CROSSFADE_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.095, bounce: 0.0 }
+pub const RAYCAST_TOOLTIP_SPRING: ui.motion.Spring = ui.motion.INSTANT.enter
+
+pub const CROSSFADE_MIN_ALPHA: f32 = 0.35
 
 priv fn clamp_f32_m(v: f32, lo: f32, hi: f32) -> f32 {
     if v < lo { lo } else if v > hi { hi } else { v }
@@ -43,14 +53,15 @@ priv fn clone_chart_points_m(src: [engine.ChartPoint]) -> Vec<engine.ChartPoint>
     out
 }
 
-/// Damped 1D physical spring stepped analytically so it stays unconditionally stable
-/// across frame-rate drops and variable refresh rates.
+/// Critically-damped, zero-bounce 1D spring backed by Blood's built-in `ui.motion.advance`.
+/// Preserves legacy `stiffness`/`damping` fields so existing struct literals remain valid.
 pub struct Spring1D {
     pub value: f32
     pub target: f32
     pub velocity: f32 = 0.0
     pub stiffness: f32 = 280.0
     pub damping: f32 = 28.0
+    pub duration: f32 = 0.11
 }
 
 pub fn Spring1D.new(initial: f32, stiffness: f32, damping: f32) -> Spring1D {
@@ -61,6 +72,20 @@ pub fn Spring1D.new(initial: f32, stiffness: f32, damping: f32) -> Spring1D {
         velocity: 0.0,
         stiffness: if stiffness > 0.0 && std.f32.is_finite(stiffness) { stiffness } else { 280.0 },
         damping: if damping > 0.0 && std.f32.is_finite(damping) { damping } else { 28.0 },
+        duration: RAYCAST_UI_SPRING.duration,
+    }
+}
+
+pub fn Spring1D.with_duration(initial: f32, duration: f32) -> Spring1D {
+    let v = if std.f32.is_finite(initial) { initial } else { 0.0 }
+    let d = if std.f32.is_finite(duration) && duration > 0.01 { duration } else { RAYCAST_UI_SPRING.duration }
+    Spring1D {
+        value: v,
+        target: v,
+        velocity: 0.0,
+        stiffness: 280.0,
+        damping: 28.0,
+        duration: d,
     }
 }
 
@@ -75,9 +100,8 @@ pub fn Spring1D.is_moving(s: Spring1D) -> bool {
     (s.value - s.target).abs() >= 0.001 || s.velocity.abs() >= 0.005
 }
 
-/// Advances the spring by `dt` seconds (clamped to `0.001..0.04s`).
-/// Snaps cleanly to `target` when `|value - target| < 0.001 && |velocity| < 0.005`.
-/// Returns `true` while the spring is still in motion.
+/// Advances the spring using Blood's built-in `ui.motion.advance` with `bounce: 0.0` (critically damped).
+/// Snaps cleanly to `target` once settled and returns `true` while still in motion.
 pub fn Spring1D.step(mut s: Spring1D, dt: f32) -> bool {
     if !std.f32.is_finite(s.value) || !std.f32.is_finite(s.target) || !std.f32.is_finite(s.velocity) {
         s.snap(if std.f32.is_finite(s.target) { s.target } else { 0.0 })
@@ -89,52 +113,18 @@ pub fn Spring1D.step(mut s: Spring1D, dt: f32) -> bool {
         return false
     }
     let safe_dt = if std.f32.is_finite(dt) { clamp_f32_m(dt, 0.001, 0.04) } else { 0.016 }
-    let k = if s.stiffness > 0.01 && std.f32.is_finite(s.stiffness) { s.stiffness } else { 280.0 }
-    let c = if s.damping > 0.01 && std.f32.is_finite(s.damping) { s.damping } else { 28.0 }
-    let w = std.f32.sqrt(k)
-    let z = c / (2.0 * w)
-    let x0 = s.value - s.target
-    let v0 = s.velocity
-
-    let x_next = 0.0
-    let v_next = 0.0
-
-    if (z - 1.0).abs() < 0.001 {
-        let e = std.f32.exp(-w * safe_dt)
-        let b = v0 + w * x0
-        x_next = e * (x0 + b * safe_dt)
-        v_next = e * (v0 - w * b * safe_dt)
-    } else if z < 1.0 {
-        let sigma = z * w
-        let wd = w * std.f32.sqrt(1.0 - z * z)
-        let e = std.f32.exp(-sigma * safe_dt)
-        let cs = std.f32.cos(wd * safe_dt)
-        let sn = std.f32.sin(wd * safe_dt)
-        let b = (v0 + sigma * x0) / wd
-        x_next = e * (x0 * cs + b * sn)
-        v_next = e * ((b * wd - sigma * x0) * cs - (x0 * wd + sigma * b) * sn)
-    } else {
-        let root = std.f32.sqrt(z * z - 1.0)
-        let sum = z + root
-        let slow = -w / sum
-        let fast = -(w * sum)
-        let gap = slow - fast
-        let c1 = (v0 - fast * x0) / gap
-        let c2 = x0 - c1
-        let e_slow = std.f32.exp(slow * safe_dt)
-        let e_fast = std.f32.exp(fast * safe_dt)
-        x_next = c1 * e_slow + c2 * e_fast
-        v_next = c1 * slow * e_slow + c2 * fast * e_fast
-    }
-
-    if !std.f32.is_finite(x_next) || !std.f32.is_finite(v_next) {
+    let safe_dur = if std.f32.is_finite(s.duration) && s.duration >= 0.02 { s.duration } else { RAYCAST_UI_SPRING.duration }
+    let mv = ui.motion.Value { x: s.value, v: s.velocity, to: s.target }
+    let sp = ui.motion.Spring { duration: safe_dur, bounce: 0.0 }
+    let moving = ui.motion.advance(mut mv, sp, safe_dt, 0.001)
+    if !std.f32.is_finite(mv.x) || !std.f32.is_finite(mv.v) {
         s.value = s.target
         s.velocity = 0.0
         return false
     }
-    s.value = s.target + x_next
-    s.velocity = v_next
-    if !s.is_moving() {
+    s.value = mv.x
+    s.velocity = mv.v
+    if !moving || !s.is_moving() {
         s.value = s.target
         s.velocity = 0.0
         return false
@@ -143,11 +133,11 @@ pub fn Spring1D.step(mut s: Spring1D, dt: f32) -> bool {
 }
 
 /// Cursor-reactive studio light rig driving specular highlights across chrome & smoked glass.
-/// Defaults to `(0.78, 0.25)` so initial & headless renders exhibit crisp top-right silver
-/// and bottom-left/bottom-right molten red-chrome reflections before any mouse motion.
+/// Calm at rest (`ambient_phase` stays `0.0`, zero idle drift): responds strictly to real
+/// pointer movement via a 120ms zero-bounce spring and sleeps immediately once settled.
 pub struct LightRig {
-    pub cursor_x: Spring1D = Spring1D { value: 0.78, target: 0.78, velocity: 0.0, stiffness: 220.0, damping: 24.0 }
-    pub cursor_y: Spring1D = Spring1D { value: 0.25, target: 0.25, velocity: 0.0, stiffness: 220.0, damping: 24.0 }
+    pub cursor_x: Spring1D = Spring1D { value: 0.78, target: 0.78, velocity: 0.0, stiffness: 220.0, damping: 24.0, duration: 0.12 }
+    pub cursor_y: Spring1D = Spring1D { value: 0.25, target: 0.25, velocity: 0.0, stiffness: 220.0, damping: 24.0, duration: 0.12 }
     pub ambient_phase: f32 = 0.0
     pub last_tick_ns: u64 = 0u64
     pub last_input_ns: u64 = 0u64
@@ -191,32 +181,30 @@ pub fn LightRig.needs_fast_frames(r: LightRig) -> bool {
     !r.reduce_motion && (r.cursor_x.is_moving() || r.cursor_y.is_moving())
 }
 
-/// Returns true only while focused, motion is allowed, and input occurred within the last 25s.
-/// Past 25s of idle or on window blur, ambient specular drift sleeps for 0% idle GPU usage.
+/// Idle ambient drift is disabled for calm Raycast-style obsidian surfaces at rest.
+/// Always returns `false` so the GPU sleeps at 0% the moment pointer springs settle.
 pub fn LightRig.needs_ambient_tick(r: LightRig, now_ns: u64) -> bool {
-    !r.reduce_motion
-        && r.window_focused
-        && now_ns >= r.last_input_ns
-        && (now_ns - r.last_input_ns) < AMBIENT_IDLE_SLEEP_NS
+    let _ = r
+    let _ = now_ns
+    false
 }
 
-/// Adaptive event-loop wait timeout in milliseconds (`16ms` fast, `33ms` ambient, `0` sleep).
+/// Adaptive event-loop wait timeout in milliseconds (`16ms` while tracking pointer, `0` sleep at rest).
 pub fn LightRig.recommended_wait_ms(r: LightRig, now_ns: u64) -> u64 {
+    let _ = now_ns
     if r.needs_fast_frames() {
         16u64
-    } else if r.needs_ambient_tick(now_ns) {
-        33u64
     } else {
         0u64
     }
 }
 
-/// Advances cursor springs and ambient specular phase.
-/// Returns `true` when shader lighting parameters changed meaningfully enough to redraw.
+/// Advances cursor tracking springs only; `ambient_phase` remains pinned at `0.0`.
+/// Returns `true` when cursor lighting coordinates changed meaningfully enough to redraw.
 pub fn LightRig.step(mut r: LightRig, now_ns: u64) -> bool {
     let prev_x = r.cursor_x.value
     let prev_y = r.cursor_y.value
-    let prev_phase = r.ambient_phase
+    r.ambient_phase = 0.0
 
     let dt = if r.last_tick_ns == 0u64 {
         r.last_tick_ns = now_ns
@@ -242,36 +230,42 @@ pub fn LightRig.step(mut r: LightRig, now_ns: u64) -> bool {
     if dt > 0.0 {
         let _ = r.cursor_x.step(dt)
         let _ = r.cursor_y.step(dt)
-        if r.needs_ambient_tick(now_ns) {
-            let ambient_dt = clamp_f32_m(dt, 0.0, 0.1)
-            let next_phase = r.ambient_phase + ambient_dt / AMBIENT_PERIOD_SEC
-            r.ambient_phase = next_phase - next_phase.floor()
-        }
     }
 
     (r.cursor_x.value - prev_x).abs() > 0.0005
         || (r.cursor_y.value - prev_y).abs() > 0.0005
-        || (r.ambient_phase - prev_phase).abs() > 0.001
 }
 
-/// Smoothly interpolates `engine.AggregateResult` values across filters, sorts, and compatible
-/// chart type switches while supporting smooth baseline-grow/cross-fade on incompatible switches.
+/// Smoothly interpolates `engine.AggregateResult` values across compatible changes (130ms, zero bounce),
+/// and uses a crisp 95ms pure opacity cross-dissolve at full target geometry on incompatible switches.
 pub struct ChartMorph {
     pub from_points: Vec<engine.ChartPoint> = []
     pub match_map: Vec<i64> = []
     pub from_y_min: f64 = 0.0
     pub from_y_max: f64 = 1.0
-    pub progress: Spring1D = Spring1D { value: 1.0, target: 1.0, velocity: 0.0, stiffness: 280.0, damping: 32.0 }
+    pub progress: Spring1D = Spring1D { value: 1.0, target: 1.0, velocity: 0.0, stiffness: 280.0, damping: 32.0, duration: 0.13 }
     pub active: bool = false
     pub baseline_grow: bool = false
+    pub cross_fade: bool = false
 }
 
 pub fn ChartMorph.new() -> ChartMorph {
     ChartMorph {}
 }
 
+/// True only during compatible value morphs (never during pure opacity cross-fades).
 pub fn ChartMorph.is_sampling(m: ChartMorph) -> bool {
-    m.active && m.progress.value < 0.999
+    m.active && !m.cross_fade && m.progress.value < 0.999
+}
+
+/// Crisp opacity multiplier (`0.35 -> 1.0`) driven by the 95ms critically-damped `cross_fade` spring.
+/// Returns `1.0` at rest and during compatible value morphs.
+pub fn ChartMorph.fade_alpha(m: ChartMorph) -> f32 {
+    if !m.active || !m.cross_fade || m.progress.value >= 0.999 {
+        return 1.0
+    }
+    let u = clamp_f32_m(m.progress.value, 0.0, 1.0)
+    CROSSFADE_MIN_ALPHA + (1.0 - CROSSFADE_MIN_ALPHA) * u
 }
 
 priv fn charts_morph_compatible(a: engine.ChartType, b: engine.ChartType) -> bool {
@@ -323,6 +317,7 @@ pub fn ChartMorph.begin(
         m.progress.snap(1.0)
         m.active = false
         m.baseline_grow = false
+        m.cross_fade = false
         return
     }
     match prev {
@@ -332,10 +327,11 @@ pub fn ChartMorph.begin(
             m.progress.snap(1.0)
             m.active = false
             m.baseline_grow = false
+            m.cross_fade = false
         }
         .Some(p) => {
             if p.points.is_empty() || !charts_morph_compatible(p.chart_type, next.chart_type) {
-                // Smooth baseline-grow / cross-fade on incompatible chart type switches (e.g. Bar <-> Line/Area/Scatter/Pie)
+                // Fast 95ms pure opacity cross-dissolve at full target geometry (zero grow-from-zero bars)
                 let (nlo, nhi) = chart_value_bounds(next)
                 m.from_points = []
                 m.match_map = []
@@ -345,10 +341,12 @@ pub fn ChartMorph.begin(
                     value: 0.0,
                     target: 1.0,
                     velocity: 0.0,
-                    stiffness: 300.0,
-                    damping: 32.0,
+                    stiffness: 360.0,
+                    damping: 38.0,
+                    duration: RAYCAST_CROSSFADE_SPRING.duration,
                 }
-                m.baseline_grow = true
+                m.baseline_grow = false
+                m.cross_fade = true
                 m.active = true
                 return
             }
@@ -383,10 +381,12 @@ pub fn ChartMorph.begin(
                 value: 0.0,
                 target: 1.0,
                 velocity: 0.0,
-                stiffness: 280.0,
-                damping: 32.0,
+                stiffness: 300.0,
+                damping: 34.0,
+                duration: RAYCAST_CHART_SPRING.duration,
             }
             m.baseline_grow = false
+            m.cross_fade = false
             m.active = true
         }
     }
@@ -402,15 +402,16 @@ pub fn ChartMorph.step(mut m: ChartMorph, dt: f32) -> bool {
         m.progress.snap(1.0)
         m.active = false
         m.baseline_grow = false
+        m.cross_fade = false
         m.from_points = []
         m.match_map = []
     }
     moving
 }
 
-/// Smoothly interpolates Y-axis bounds during an active morph; exact at rest.
+/// Smoothly interpolates Y-axis bounds during compatible morphs; exact at rest and during cross-fades.
 pub fn ChartMorph.lerp_bounds(m: ChartMorph, target_min: f64, target_max: f64) -> (f64, f64) {
-    if !m.active || m.baseline_grow || m.progress.value >= 0.999 {
+    if !m.active || m.cross_fade || m.baseline_grow || m.progress.value >= 0.999 {
         (target_min, target_max)
     } else {
         let t = clamp_f64_m(m.progress.value.to_f64(), 0.0, 1.0)
@@ -421,15 +422,14 @@ pub fn ChartMorph.lerp_bounds(m: ChartMorph, target_min: f64, target_max: f64) -
     }
 }
 
-/// Samples an interpolated `AggregateResult` using precomputed label indices (O(N)).
-/// When `baseline_grow` is active, values grow smoothly from baseline `0.0`.
-/// At rest (`!active` or `progress >= 0.999`), moves `target` out with ZERO clones!
+/// Samples an interpolated `AggregateResult` using precomputed label indices (O(N)) with zero overshoot.
+/// At rest or during `cross_fade`, moves `target` out at full geometry with ZERO clones!
 pub fn ChartMorph.sample(m: ChartMorph, move target: engine.AggregateResult) -> engine.AggregateResult {
-    if !m.active || m.progress.value >= 0.999 || (!m.baseline_grow && m.from_points.is_empty()) {
+    if !m.active || m.cross_fade || m.progress.value >= 0.999 || (!m.baseline_grow && m.from_points.is_empty()) {
         return move target
     }
 
-    let t = clamp_f64_m(m.progress.value.to_f64(), 0.0, 1.05)
+    let t = clamp_f64_m(m.progress.value.to_f64(), 0.0, 1.0)
     let pts: Vec<engine.ChartPoint> = Vec.with_capacity<engine.ChartPoint>(target.points.len())
 
     for i in 0..target.points.len() {

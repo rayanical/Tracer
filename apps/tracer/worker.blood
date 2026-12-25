@@ -43,8 +43,18 @@ pub enum AiCmd {
         meta: engine.DatasetMeta
         prompt: str
         current_query: Option<engine.AggregateQuery>
+        current_chart: Option<engine.AggregateResult>
+        current_kpis: Vec<engine.QuickStat>
+        insights: Vec<ai.InsightItem>
         active_filters: Vec<engine.FilterSpec>
-        recent_turns: Vec<str>
+        ctx: ai.ConversationContext
+    }
+    SummarizeDataset {
+        gen: u64
+        cfg: ai.AiConfig
+        meta: engine.DatasetMeta
+        overview: engine.InstantOverview
+        insights: Vec<ai.InsightItem>
     }
     Shutdown
 }
@@ -75,6 +85,7 @@ pub enum WorkerEvent {
     DbError { message: str }
     ExportDone { message: str, is_error: bool }
     AiPlanned { gen: u64, dataset_id: str, answer: ai.PlannedAnswer }
+    BriefReady { gen: u64, dataset_id: str, brief: ai.DatasetBrief }
 }
 
 /// Execute one database worker command against the exclusively owned `engine.Workspace`.
@@ -206,14 +217,29 @@ pub fn process_db_cmd(
     }
 }
 
-/// Execute one AI worker command via optional BYOK OpenAI Decisions/Responses routing.
-/// Never touches DuckDB; safely falls back to `ai.plan_lens_local` on any failure.
+/// Execute one AI worker command via hybrid Gemini Decisions 2 / OpenAI `gpt-6-luna` routing.
+/// Never touches DuckDB; safely falls back to local planning/briefs on any failure.
 pub fn process_ai_cmd(move cmd: AiCmd) -> Option<WorkerEvent> needs { net_curl.HttpClient } {
     match move cmd {
-        .PlanOnline { gen, cfg, meta, prompt, current_query, active_filters, recent_turns } => {
+        .PlanOnline { gen, cfg, meta, prompt, current_query, current_chart, current_kpis, insights, active_filters, ctx } => {
             let ds_id = meta.id.clone()
-            let ans = ai.plan_lens_online_with_history(cfg, meta, prompt, current_query, active_filters, recent_turns)
+            let ans = ai.plan_or_answer_online(
+                cfg,
+                meta,
+                prompt,
+                current_query,
+                current_chart,
+                current_kpis,
+                insights,
+                active_filters,
+                ctx,
+            )
             .Some(.AiPlanned { gen, dataset_id: ds_id, answer: move ans })
+        }
+        .SummarizeDataset { gen, cfg, meta, overview, insights } => {
+            let ds_id = meta.id.clone()
+            let brief = ai.summarize_dataset_brief(cfg, meta, overview, insights)
+            .Some(.BriefReady { gen, dataset_id: ds_id, brief: move brief })
         }
         .Shutdown => .None
     }

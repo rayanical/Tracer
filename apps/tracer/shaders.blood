@@ -9,8 +9,9 @@ namespace tracer
 // - `0.38..0.52`: `RedChromeEdgeCard`  (canonical `0.45`)
 // - `0.58..0.72`: `BlackChromeSurface` (canonical `0.65`)
 // - `0.78..0.95`: `RubyChromeButton`   (canonical `0.85`)
-// For presets 1..4: `GlassRim.sheen` carries `light_x` (`0..1`), `GlassRim.corner` carries
-// `ambient_phase` (`0..1`), and `GlassRim.glow` carries metallic intensity / focus boost.
+// For presets 1..4: `GlassRim.sheen` carries `light_x` (`0..1`), `GlassRim.prism` carries
+// `light_y` (`0..1`), `GlassRim.corner` is retained for API compatibility (`0.0` at rest, zero
+// idle drift), and `GlassRim.glow` carries metallic intensity / focus boost.
 // Keep `alpha_mul == 1.0` when using presets because `ui.engine.glass_quad` scales `wash`.
 //
 // `QUAD_GRADIENT` (`kind == 5`) upgrades into `SculptedRedChromeBar` when `rim_alpha > 0.05`.
@@ -619,11 +620,8 @@ fragment QuadFOut quad_fs(
             float boost = clamp(glow_str, 0.25f, 2.0f);
             float lx = clamp(top_sheen, 0.0f, 1.0f);
             float ly = ((q.flags & 16u) == 0u) ? clamp(float(q.border.w), 0.0f, 1.0f) : 0.30f;
-            float p = fract(corner_boost) * 6.2831853f;
-            float drift = sin(p) * 0.055f + sin(2.0f * p + 1.1f) * 0.02f;
-            float drift_y = sin(p + 1.5707963f) * 0.04f + sin(2.0f * p + 0.4f) * 0.015f;
-            float focus_x = clamp(lx + drift, 0.08f, 0.92f);
-            float focus_y = clamp(ly + drift_y, 0.08f, 0.92f);
+            float focus_x = clamp(lx, 0.08f, 0.92f);
+            float focus_y = clamp(ly, 0.08f, 0.92f);
 
             float3 rim_rgb = float3(0.0f);
             float rim_a = 0.0f;
@@ -657,11 +655,11 @@ fragment QuadFOut quad_fs(
                     rgb += float3(0.78f, 0.82f, 0.88f) * (near_rim * (tr_pool * 0.10f) * boost);
                     rgb += float3(0.88f, 0.07f, 0.06f) * (near_rim * (bl_pool * 0.14f) * boost);
 
-                    float3 steel = mix(float3(0.018f, 0.020f, 0.027f), float3(0.068f, 0.074f, 0.092f), 0.35f + 0.65f * top_light);
-                    float3 tr_col = mix(float3(0.76f, 0.03f, 0.04f), float3(0.96f, 0.97f, 1.0f), clamp(tr_spec * 0.82f, 0.0f, 1.0f));
-                    float3 bl_col = mix(float3(0.70f, 0.014f, 0.022f), float3(1.0f, 0.24f, 0.15f), clamp(bl_spec * 0.70f, 0.0f, 1.0f));
-                    rim_rgb = steel + tr_col * (tr_spec * 0.86f) + bl_col * (bl_spec * 0.82f);
-                    rim_a = clamp(0.88f + 0.12f * max(tr_spec, bl_spec), 0.0f, 1.0f);
+                    float3 steel = mix(float3(0.022f, 0.024f, 0.032f), float3(0.088f, 0.094f, 0.116f), 0.35f + 0.65f * top_light);
+                    float3 tr_col = mix(float3(0.76f, 0.03f, 0.04f), float3(0.98f, 0.98f, 1.0f), clamp(tr_spec * 0.85f, 0.0f, 1.0f));
+                    float3 bl_col = mix(float3(0.72f, 0.014f, 0.022f), float3(1.0f, 0.24f, 0.15f), clamp(bl_spec * 0.72f, 0.0f, 1.0f));
+                    rim_rgb = steel + tr_col * (tr_spec * 0.88f) + bl_col * (bl_spec * 0.84f);
+                    rim_a = clamp(0.90f + 0.10f * max(tr_spec, bl_spec), 0.0f, 1.0f);
                 } else {
                     rgb += float3(1.0f, 1.0f, 1.0f) * (diag * 0.030f + tr_pool * 0.026f) * boost;
                     rgb += float3(0.72f, 0.08f, 0.10f) * (bl_pool * 0.020f * edge_fall) * boost;
@@ -1515,10 +1513,7 @@ fragment FrostedFOut fs_frosted(
     float boost = 1.0f;
     bool is_red_card = false;
     if (wash >= 0.20f && wash <= 0.95f) {
-        float lx = clamp(float(q.shadow.x), 0.0f, 1.0f);
-        float ph = fract(float(q.shadow.y)) * 6.2831853f;
-        float drift = sin(ph) * 0.055f + sin(2.0f * ph + 1.1f) * 0.02f;
-        fx = clamp(lx + drift, 0.08f, 0.92f);
+        fx = clamp(float(q.shadow.x), 0.08f, 0.92f);
         boost = clamp(float(q.border.z), 0.25f, 2.0f);
         is_red_card = (wash >= 0.38f && wash <= 0.52f);
     }

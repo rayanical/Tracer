@@ -521,6 +521,7 @@ priv fn run_desktop_loop(
     let state = AppState {
         prefs,
         dark_mode: prefs.dark_mode,
+        ai_config: ai.AiConfig { auto_brief: prefs.auto_brief },
         light_rig: rig,
         now_ns: start_ns,
     }
@@ -563,10 +564,20 @@ priv fn run_desktop_loop(
     while !r.should_exit() {
         clean = false
         state.now_ns = std.sys.Clock.now()
-        // Auto-expire transient toast when deadline passed
+        // Auto-expire transient toast, auto-tuck dataset brief, and clear info-button pulse deadlines
         if !state.toast_msg.is_empty() && state.toast_until_ns > 0u64 && state.now_ns >= state.toast_until_ns {
             state.toast_msg = ""
             state.toast_until_ns = 0u64
+            state.bump_rev()
+        }
+        if state.brief_open && state.brief_tuck_until_ns > 0u64 && state.now_ns >= state.brief_tuck_until_ns {
+            state.brief_open = false
+            state.brief_tuck_until_ns = 0u64
+            state.brief_pulse_until_ns = state.now_ns + 450_000_000u64
+            state.bump_rev()
+        }
+        if state.brief_pulse_until_ns > 0u64 && state.now_ns >= state.brief_pulse_until_ns {
+            state.brief_pulse_until_ns = 0u64
             state.bump_rev()
         }
         // Drain any completed background worker events immediately and flush any follow-up DB/AI commands
@@ -598,11 +609,15 @@ priv fn run_desktop_loop(
         if state.is_fast_animating() {
             r.sh.every("fast_anim", std.time.millis(16), .AnimTick)
             r.sh.frame()
-        } else if state.light_rig.needs_ambient_tick(state.now_ns) {
-            r.sh.every("ambient_light", std.time.millis(33), .AnimTick)
         }
         if !state.toast_msg.is_empty() && state.toast_until_ns > 0u64 {
             r.sh.at("toast_clear", state.toast_until_ns, .DismissToast)
+        }
+        if state.brief_open && state.brief_tuck_until_ns > 0u64 {
+            r.sh.at("brief_tuck", state.brief_tuck_until_ns, .AutoTuckBrief)
+        }
+        if state.brief_pulse_until_ns > 0u64 {
+            r.sh.at("brief_pulse_end", state.brief_pulse_until_ns, .EndBriefPulse)
         }
 
         r.reconcile_windows()
