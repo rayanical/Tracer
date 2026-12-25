@@ -8,6 +8,10 @@ A local-first desktop app for exploring CSV, TSV, Excel, JSON, and Parquet files
 
 Compiles to a 3.6 MB native binary (21 MB macOS DMG including DuckDB v1.5.6) with 71.8 ms cold window startup, 125 FPS Metal charts, and 6.35 ms jumps across million-row tables.
 
+**[Download for macOS (Apple Silicon)](https://github.com/rayanical/Tracer/releases/latest/download/Tracer-2.0.0-macos-arm64.dmg)** · [All Releases](https://github.com/rayanical/Tracer/releases)
+
+<sub>Ad-hoc signed build: after dragging `Tracer.app` to Applications, run `xattr -cr /Applications/Tracer.app` once before first launch.</sub>
+
 [Demo](#demo) · [Features](#features) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [Architecture](#architecture) · [Development](DEVELOPMENT.md)
 
 </div>

@@ -1,8 +1,8 @@
 namespace tracer
 
-// Raycast-crisp, critically-damped (zero-bounce) motion primitives backed by Blood's
+// Critically-damped (zero-bounce) motion primitives backed by Blood's
 // built-in `ui.motion` library (`INSTANT`, `LEAD`, `Spring`, `Value`, `advance`),
-// cursor-reactive lighting rig (zero idle drift), and smooth chart morphing (130ms value
+// cursor-reactive lighting rig (zero idle drift), and smooth chart transitions (130ms value
 // lerp on compatible switches, 95ms pure opacity cross-dissolve at full target geometry
 // on incompatible switches). All motion types honor `reduce_motion` and sleep at rest (0% idle GPU).
 
@@ -11,11 +11,11 @@ pub const LIGHT_DEFAULT_Y: f32 = 0.25
 pub const AMBIENT_PERIOD_SEC: f32 = 20.0
 pub const AMBIENT_IDLE_SLEEP_NS: u64 = 25_000_000_000u64
 
-pub const RAYCAST_UI_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.11, bounce: 0.0 }
-pub const RAYCAST_CHART_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.13, bounce: 0.0 }
-pub const RAYCAST_LIGHT_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.12, bounce: 0.0 }
-pub const RAYCAST_CROSSFADE_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.095, bounce: 0.0 }
-pub const RAYCAST_TOOLTIP_SPRING: ui.motion.Spring = ui.motion.INSTANT.enter
+pub const UI_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.11, bounce: 0.0 }
+pub const CHART_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.13, bounce: 0.0 }
+pub const LIGHT_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.12, bounce: 0.0 }
+pub const CROSSFADE_SPRING: ui.motion.Spring = ui.motion.Spring { duration: 0.095, bounce: 0.0 }
+pub const TOOLTIP_SPRING: ui.motion.Spring = ui.motion.INSTANT.enter
 
 pub const CROSSFADE_MIN_ALPHA: f32 = 0.35
 
@@ -72,13 +72,13 @@ pub fn Spring1D.new(initial: f32, stiffness: f32, damping: f32) -> Spring1D {
         velocity: 0.0,
         stiffness: if stiffness > 0.0 && std.f32.is_finite(stiffness) { stiffness } else { 280.0 },
         damping: if damping > 0.0 && std.f32.is_finite(damping) { damping } else { 28.0 },
-        duration: RAYCAST_UI_SPRING.duration,
+        duration: UI_SPRING.duration,
     }
 }
 
 pub fn Spring1D.with_duration(initial: f32, duration: f32) -> Spring1D {
     let v = if std.f32.is_finite(initial) { initial } else { 0.0 }
-    let d = if std.f32.is_finite(duration) && duration > 0.01 { duration } else { RAYCAST_UI_SPRING.duration }
+    let d = if std.f32.is_finite(duration) && duration > 0.01 { duration } else { UI_SPRING.duration }
     Spring1D {
         value: v,
         target: v,
@@ -113,7 +113,7 @@ pub fn Spring1D.step(mut s: Spring1D, dt: f32) -> bool {
         return false
     }
     let safe_dt = if std.f32.is_finite(dt) { clamp_f32_m(dt, 0.001, 0.04) } else { 0.016 }
-    let safe_dur = if std.f32.is_finite(s.duration) && s.duration >= 0.02 { s.duration } else { RAYCAST_UI_SPRING.duration }
+    let safe_dur = if std.f32.is_finite(s.duration) && s.duration >= 0.02 { s.duration } else { UI_SPRING.duration }
     let mv = ui.motion.Value { x: s.value, v: s.velocity, to: s.target }
     let sp = ui.motion.Spring { duration: safe_dur, bounce: 0.0 }
     let moving = ui.motion.advance(mut mv, sp, safe_dt, 0.001)
@@ -181,7 +181,7 @@ pub fn LightRig.needs_fast_frames(r: LightRig) -> bool {
     !r.reduce_motion && (r.cursor_x.is_moving() || r.cursor_y.is_moving())
 }
 
-/// Idle ambient drift is disabled for calm Raycast-style obsidian surfaces at rest.
+/// Idle ambient drift is disabled so obsidian surfaces remain calm at rest.
 /// Always returns `false` so the GPU sleeps at 0% the moment pointer springs settle.
 pub fn LightRig.needs_ambient_tick(r: LightRig, now_ns: u64) -> bool {
     let _ = r
@@ -343,7 +343,7 @@ pub fn ChartMorph.begin(
                     velocity: 0.0,
                     stiffness: 360.0,
                     damping: 38.0,
-                    duration: RAYCAST_CROSSFADE_SPRING.duration,
+                    duration: CROSSFADE_SPRING.duration,
                 }
                 m.baseline_grow = false
                 m.cross_fade = true
@@ -383,7 +383,7 @@ pub fn ChartMorph.begin(
                 velocity: 0.0,
                 stiffness: 300.0,
                 damping: 34.0,
-                duration: RAYCAST_CHART_SPRING.duration,
+                duration: CHART_SPRING.duration,
             }
             m.baseline_grow = false
             m.cross_fade = false

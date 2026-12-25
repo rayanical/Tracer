@@ -212,7 +212,7 @@ pub enum Msg {
     TableScrollBy { dy: f32 }
     TableScrollToRow(u64)
 
-    // Floating Raycast natural language pill
+    // Floating natural language command bar
     PromptTextChanged(str)
     PromptFocusChanged(bool)
     SubmitPrompt
@@ -286,7 +286,7 @@ pub struct AppState {
     pub drilldown_loading: bool = false
     pub drilldown_scroll_y: f32 = 0.0
 
-    // Floating Raycast prompt pill
+    // Floating command bar prompt
     pub prompt_text: str = ""
     pub prompt_focused: bool = false
     pub ai_busy: bool = false
@@ -1519,7 +1519,7 @@ pub fn handle_msg(
             }
         }
 
-        // Floating Raycast natural language pill
+        // Floating natural language command bar
         .PromptTextChanged(next) => {
             s.prompt_text = next
         }

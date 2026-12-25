@@ -36,10 +36,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install system deps for Blood UI + libcurl + DuckDB + bubblewrap
+      - name: Install system deps for Blood UI + libcurl + DuckDB
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19 libcurl4-openssl-dev libwayland-dev libxcb1-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig1-dev patchelf unzip bubblewrap
+          sudo apt-get install -y clang-19 libcurl4-openssl-dev libwayland-dev libxcb1-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig1-dev patchelf unzip
       - name: Install Blood toolchain
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
