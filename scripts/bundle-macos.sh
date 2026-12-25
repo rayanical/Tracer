@@ -2,7 +2,7 @@
 # Package Tracer as a standalone, self-contained macOS .app bundle and DMG installer.
 set -eu
 
-VERSION="${TRACER_VERSION:-1.0.0}"
+VERSION="${TRACER_VERSION:-2.0.0}"
 ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 DIST="$ROOT/dist"
 APP="$DIST/Tracer.app"
@@ -95,6 +95,26 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Tabular Dataset</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>csv</string>
+        <string>tsv</string>
+        <string>xlsx</string>
+        <string>json</string>
+        <string>ndjson</string>
+        <string>parquet</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF

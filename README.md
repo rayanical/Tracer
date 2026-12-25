@@ -1,77 +1,89 @@
 <div align="center">
 
 <h1>
-  <img src="assets/tracer-wordmark.svg" alt="Tracer" width="460" />
+  <img src="assets/tracer-wordmark.svg" alt="Tracer" width="420" />
 </h1>
 
-**Local-first, GPU-accelerated, AI-native desktop analytics built in Blood, Blood UI, and native DuckDB.**
+**Apple Preview for datasets — a fast, native, local-first data explorer built in Blood, Blood UI, and embedded DuckDB.**
 
-Zero Electron. Zero WebView. Zero Next.js. Zero FastAPI. Zero local web servers. Compiles to a **9.2 MB native binary** (`25 MB` standalone macOS `.dmg` including DuckDB v1.5.6 and embedded SQLite) with **5.71 ms headless engine startup**.
+Zero Electron. Zero WebView. Zero local web servers. Compiles to a **3.2 MB native binary** (`21 MB` standalone macOS `.dmg` including DuckDB v1.5.6) with **6.5 ms engine startup** and **69 ms cold Metal first frame**.
 
-[Workspace](#workspace) · [Benchmarks](#benchmarks) · [Architecture](#architecture) · [Build & Run](#build-and-run)
+[Highlights](#highlights) · [Screenshots](#screenshots) · [Performance](#performance) · [Architecture](#architecture) · [Build & Run](#build-and-run)
 
 </div>
 
-## Workspace
+## Highlights
 
-Open a file or choose **Open sample data**. Start a new analysis from the sidebar. Ask a question with Enter or ⌘Enter. Use **Edit, filter & export** for manual controls, **Analyze** for statistics and **Data table** to inspect or clean records. Click a chart point for source rows. **Insights** describes the full dataset.
+Drop any **CSV, TSV, Excel (`.xlsx`), JSON/NDJSON, or Parquet** file onto Tracer and understand it in seconds.
 
-Try this sequence with Gapminder.
+- **Instant Auto-Overview:** Opening or dropping a dataset immediately profiles every column, selects the best lead visualization, surfaces 4 key summary metrics, highlights a concrete data-backed takeaway, and suggests 3 contextual next steps.
+- **Natural Language as a Live Lens:** Press `/` or `⌘K` to focus the floating frosted-glass command pill. Queries mutate the active view directly (chart type, axes, aggregation, filters, comparisons, sorting, or switching to rows) with instant `⌘Z` undo — no cluttered chatbot transcript.
+- **Local-First + Optional Gemini Decisions 2:** Everything works offline out of the box with a sub-millisecond deterministic parser. On first run, an optional onboarding sheet lets you add a **Gemini API key** (stored in macOS Keychain) for **Google Gemini Decisions 2** (`gemini-decision-2`, `v1beta/decisions`) — or switch to OpenAI in `⌘,` Settings. Raw datasets stay in local DuckDB.
+- **Direct Manipulation & Progressive Disclosure:** Click inline chart controls (`Line`, `Sum of Pop`, `by Year`, `Compare`, `⋯`) for frosted popovers, hover any bar or vertex for anchored tooltips, or click a data point to filter, exclude, compare, or slide open a frosted drawer of the exact matching source rows.
+- **Virtualized 1M+ Row Table (`⌘2`):** Blood UI's Fenwick-tree `ui.VList` streams windowed DuckDB slices with click-to-sort headers, type hints, and right-aligned formatted numbers.
+- **Multi-Dataset Vertical Sidebar (`⌘\`):** Open or drop multiple datasets simultaneously, switch tabs cleanly, and close tabs to release DuckDB memory.
+- **Obsidian Optics GPU Rendering:** Native Metal rendering with dark and light themes, SF Symbols, continuous squircles, frosted backdrop blur (`QUAD_FROST`), and subtle chromatic-red Liquid Glass rims (`GlassRim`) on focal moments.
 
-1. Ask “average life_exp by continent”.
-2. Apply `continent = Europe` in the filter field.
-3. Ask “break that down by year”, then “forecast the next 3 periods”.
-4. Ask “put everything into a dashboard”. Reopen the analysis from the sidebar.
+## Screenshots
 
-Use ⌘Z and ⇧⌘Z for workspace changes, and ⌘K for commands. Undo history lasts for the session. Saved analyses restore their conversation, latest chart, filters, transformation steps, notebook and dashboard from SQLite. Keep the original files available. Joined and appended datasets must be recreated after restart.
+<p align="center">
+  <img src="assets/screenshots/explore-dark.png" alt="Tracer Explore Dark" width="49%" />
+  <img src="assets/screenshots/explore-light.png" alt="Tracer Explore Light" width="49%" />
+</p>
 
-Offline commands include `exclude Europe`, `filter year >= 1990`, `create column double_pop = pop * 2`, `remove duplicates`, `join customers.csv on customer_id`, `append orders.csv`, `run linear regression`, `pin this chart` and `export this as PDF`. Exports open a native save dialog. Forecasts use ordered observations from the visible chart, so one period means one chart interval.
+<p align="center">
+  <img src="assets/screenshots/popover-dark.png" alt="Tracer Direct Manipulation Popover" width="49%" />
+  <img src="assets/screenshots/table-dark.png" alt="Tracer Virtualized Table" width="49%" />
+</p>
 
-## What Tracer Does
+<p align="center">
+  <img src="assets/screenshots/multi-tab-dark.png" alt="Tracer Multi-Dataset Vertical Tabs" width="49%" />
+  <img src="assets/screenshots/onboarding-dark.png" alt="Tracer First-Run BYOK Onboarding" width="49%" />
+</p>
 
-- **Multi-format local data engine:** Import **CSV, TSV, Excel (`.xlsx`), JSON/NDJSON, and Parquet** simultaneously into an embedded native DuckDB v1.5.6 engine. Supports multi-dataset `JOIN` and `UNION`, calculated columns, reversible cleaning (drop duplicates, drop nulls, trim, undo/redo replayed from immutable source tables), guarded type inference, KLL quantile outlier detection (`pkg/sketch`), and persistent local workspace storage (`pkg/sql` + `pkg/bsqlite`).
-- **GPU-accelerated Blood UI:** Native Metal (macOS) and Vulkan/wgpu (Linux) rendering with neutral dark and light themes with vermilion accents, `⌘K` fuzzy Command Palette (`pkg/fuzzy`), interactive hover tooltips, click-to-drill-down source row inspection, virtualized/bounded table paging, and native OS file dialogs (`ui.desktop`).
-- **AI-native analytics (optional, offline-first):**
-  - **OpenAI Decisions API (`/v1/decisions`, `gpt-6-luna`)** for fast constrained intent routing, column selection, chart selection, aggregation, and tool selection (`$0.10/1M` input, `$0.00` output).
-  - **OpenAI Responses API (`/v1/responses`, `gpt-6-luna` / `gpt-6-sol` / `gpt-6-astra`)** with `store: false` enforced on every call as a fallback for structured chart planning.
-  - All numbers are computed deterministically by DuckDB; AI never fabricates numerical results. Manual controls and supported local commands work offline. With OpenAI enabled, online planning can send schema statistics, chart settings, your question and recent online prompts. Sample values are off by default.
-- **Agentic Experiments & Sandboxed Execution:**
-  - Native pure-Blood statistical suite (zero Python required): **Welch's t-test**, **OLS linear regression**, multi-threaded SIMD **k-means++ clustering (`pkg/kmeans`)**, **Holt linear forecasting** with 95% intervals, and seeded **Monte Carlo bootstrap simulation**.
-  - Strictly isolated **macOS Seatbelt (`sandbox-exec`) Python runner**: `(deny network*)`, writes confined to isolated temp scratch, reads restricted to Python runtime and read-only exported dataset CSV (no `~/.ssh`, `~/.aws`, or `/Users` read access), stripped environment secrets, and `RLIMIT_CPU` / `RLIMIT_FSIZE` limits.
-- **Native Exports:** Crisp vector **SVG**, **PNG** (`pkg/image`), multi-page vector **PDF 1.4**, and **CSV** (`pkg/csv`) with zero browser dependencies.
-- **Privacy & Audited Security:** Bring-your-own-key stored strictly in macOS **Security.framework Keychain** (`ui.desktop.CredentialHost`), audited OS **`libcurl`** TLS 1.2+ (never Blood's unaudited `pkg/tls`), and an in-app **Outbound AI Payload Audit Log**.
+## Performance
 
-## Benchmarks
+Measured on Apple Silicon macOS (8 cores, 16 GB RAM) with `--opt 3` release builds (`./dist/tracer --profile` and `./dist/tracer --bench-startup`). DuckDB imports, queries, and optional AI calls execute off the UI thread on dedicated Blood worker tasks so the Metal frame loop stays responsive.
 
-Measured on Apple Silicon macOS (8 cores, 16 GB RAM), 5 runs per workload on identical CSV files with release `--opt 3` builds and verified exact numerical checksum parity. Full vetted report in [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md).
+| Metric / Workload | Measured (`--opt 3`) | Details |
+| --- | ---: | --- |
+| **Native Binary / DMG Size** | **3.2 MB** (`21 MB` DMG) | Self-contained `Tracer.app` (58 MB incl. arm64 DuckDB v1.5.6) |
+| **Cold Engine Startup** | **6.46 ms** · `24.4 MiB` RSS | Headless DuckDB v1.5.6 init |
+| **Cold Metal First Frame** | **69.02 ms** · `66.1 MiB` RSS | CoreText + Metal offscreen present |
+| **Drop-to-First-Insight (Gapminder 1.7k)** | **36.75 ms** | `14.1 ms` import · `0.5 ms` overview · `20.6 ms` first Metal frame |
+| **Drop-to-First-Insight (10k × 7)** | **51.32 ms** | `38.7 ms` import · `1.7 ms` overview · `7.8 ms` Metal frame |
+| **Drop-to-First-Insight (100k × 7)** | **272.45 ms** | `239.7 ms` import · `2.6 ms` overview · `10.7 ms` Metal frame |
+| **Chart Switch / Filter Toggle (100k)** | **7.34 ms** / **11.09 ms** | Cached query + UI layout + Metal present |
+| **Chart Switch / Filter Toggle (1M)** | **12.68 ms** / **18.75 ms** | Warm aggregation + Metal present |
+| **Hover Redraw Deduplication** | **1 / 100 events** | 100 same-bar pointer moves trigger 1 state revision |
+| **1M-Row `ui.VList` Jump to Row 500k** | **57.86 ms** | Windowed DuckDB fetch + virtualized list step |
 
-| Metric / Workload | Legacy Analytico (Python + FastAPI + DuckDB) | **Tracer Native (Blood + Blood UI + DuckDB)** | Delta | Parity |
-| --- | ---: | ---: | ---: | :---: |
-| **Headless Startup + DuckDB** | 671.23 ms · 133.1 MiB | **5.71 ms · 24.3 MiB** | **117.6x faster · -81.8% RAM** | exact |
-| **Executable / Runtime** | 140.7 MB venv (+ ~350 MB Next.js) | **9.2 MB binary (`25 MB` DMG)** | **~95% smaller** | — |
-| **Gapminder (1,704 × 6)** | 158.9 ms · 167.2 MiB | **14.5 ms · 43.3 MiB** | **10.98x faster · -74.1% RAM** | `319.8189` ✓ |
-| **Small 10k (10,000 × 5)** | 192.9 ms · 168.6 MiB | **26.7 ms · 44.9 MiB** | **7.22x faster · -73.4% RAM** | `4997545.0` ✓ |
-| **Wide 10k × 50 cols** | 494.1 ms · 204.7 MiB | **183.1 ms · 106.3 MiB** | **2.70x faster · -48.1% RAM** | `4997545.0` ✓ |
-| **Medium 100k (100,000 × 10)** | 543.8 ms · 207.9 MiB | **254.3 ms · 94.1 MiB** | **2.14x faster · -54.7% RAM** | `49979950.0` ✓ |
-| **Million 1M (1,000,000 × 5)** | 1,788.3 ms · 263.0 MiB | **515.3 ms · 237.4 MiB** | **3.47x faster · -9.7% RAM** | `500249500.0` ✓ |
-| **Warm Cached Query (1M)** | 0.036 ms | **0.003 ms** | **12.0x faster** | exact |
+## Keyboard Shortcuts
+
+- `⌘O` — Open dataset (`CSV`, `TSV`, `XLSX`, `JSON`, `Parquet`)
+- `⌘1` / `⌘2` — Switch between Chart and Table views
+- `/` or `⌘K` — Focus the natural language lens pill
+- `⌘\` — Toggle vertical dataset sidebar
+- `⌘Z` / `⇧⌘Z` — Undo / Redo lens changes and filters
+- `⌘,` — Open compact Settings modal
+- `Esc` — Dismiss popovers, drawer, or modals
 
 ## Architecture
 
 ```text
 workspace.blood
 ├── pkg/duckdb/       Native DuckDB v1.5.6 C DataChunk API bindings (linear handles, zero leaks)
-├── pkg/net_curl/     Audited OS libcurl TLS 1.2+ HTTPS client (never Blood's unaudited pkg/tls)
-├── pkg/engine/       CSV/TSV (pkg/csv SIMD), XLSX (pkg/zip+pkg/xml), JSON, Parquet, KLL outliers (pkg/sketch), reversible transforms, joins/unions, deterministic aggregation, SQLite workspace (pkg/bsqlite)
-├── pkg/ai/           OpenAI Decisions (gpt-6-luna) + Responses (store: false) + local offline planner & insights
-├── pkg/sandbox/      Native Blood stats (Welch t-test, OLS, pkg/kmeans, Holt, Monte Carlo) + macOS Seatbelt Python sandbox
-├── pkg/viz/          Shared GPU chart geometry, Blood crimson dark/light palette, dashboard grid, SVG/PNG/PDF 1.4 export
-└── apps/tracer/      Native Blood UI desktop app (Metal/wgpu, ui.desktop Keychain + file dialogs, pkg/fuzzy Cmd+K palette)
+├── pkg/net_curl/     Audited OS libcurl TLS 1.2+ HTTPS transport
+├── pkg/macos_drop/   Native macOS NSDraggingDestination & Finder "Open With" shim with pipe wakeup
+├── pkg/engine/       Multi-format ingest (CSV/TSV/XLSX/JSON/Parquet), KLL outliers, auto-overview, multi-series aggregate & windowed VList paging
+├── pkg/ai/           Contextual Lens controller: sub-ms offline parser + Google Gemini Decisions 2 (`gemini-decision-2`) & optional OpenAI BYOK
+├── pkg/viz/          Obsidian Optics dark/light palette, Heckbert 1-2-5 nice ticks, anchor hit-testing, SVG/PNG/CSV export
+└── apps/tracer/      Native Blood UI desktop app (Metal Liquid Glass & frost, dual async workers, ui.VList table, Keychain BYOK)
 ```
 
 ## Build and Run
 
-Requires Blood `v0.0.19+` and Xcode Command Line Tools 16.3+ (macOS Apple Silicon) or Clang 19 + Vulkan/Wayland/XCB/FreeType/HarfBuzz/Fontconfig dev packages (Linux).
+Requires Blood `v0.0.19+` and Xcode Command Line Tools 16.3+ on macOS Apple Silicon (or Clang 19 + Vulkan/Wayland/XCB/FreeType/HarfBuzz/Fontconfig dev packages on Linux).
 
 ```sh
 # 1. Install Blood toolchain (if not installed)
@@ -81,14 +93,14 @@ export PATH="$HOME/.blood/bin:$PATH"
 # 2. Fetch native DuckDB v1.5.6 C library
 sh scripts/fetch-duckdb.sh
 
-# 3. Verify packages, typecheck, and run all native tests
+# 3. Verify workspace, typecheck, and run all native tests
 blood pkg lock
 blood check --all-errors
 blood test --engine native
 
-# 4. Build and launch Tracer
+# 4. Build and run Tracer
 blood build tracer.main --opt 3 -o dist/tracer
-./dist/tracer
+./dist/tracer --open assets/datasets/gapminder.csv
 
 # 5. Package standalone macOS Tracer.app and DMG installer
 sh scripts/bundle-macos.sh

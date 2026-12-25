@@ -19,8 +19,8 @@ pub struct HttpResponse {
     pub body: str
 }
 
-/// Native audited libcurl C shim boundary.
-pub extern service CurlNative {
+/// Native audited libcurl C shim boundary (thread-safe: zero mutable globals; per-request CURL* easy handles).
+pub shareable extern service CurlNative {
     priv fn request(
         method: [u8],
         url: [u8],

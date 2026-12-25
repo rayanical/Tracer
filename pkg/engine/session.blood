@@ -1,8 +1,10 @@
 namespace engine
 
-/// Multi-dataset native DuckDB analytical workspace.
-/// Preserves immutable original source tables (`src_<id>`) and builds typed/transformed
-/// active tables (`tbl_<id>`) so every cleaning step is deterministic and reversible.
+/// Slim native DuckDB dataset preview session.
+/// Loads CSV, TSV, XLSX, JSON, and Parquet into typed tables (`src_<id>` + `tbl_<id>`),
+/// infers column semantics + KLL outlier stats, generates instant overviews,
+/// and serves cached aggregations, multi-series comparisons, filtered row windows,
+/// drill-downs, and CSV export.
 pub linear struct Workspace {
     pub db: duckdb.Database
     pub datasets: Vec<DatasetMeta>
@@ -57,8 +59,8 @@ priv fn sanitize_id(seq: u64) -> str {
     "ds_${seq}"
 }
 
-/// Import any supported file (CSV, TSV, XLSX, JSON, Parquet) into the DuckDB workspace.
-/// Preserves original data in `src_<id>` and materializes typed `tbl_<id>` + full profile.
+/// Import any supported file (CSV, TSV, XLSX, JSON, Parquet) into the DuckDB session.
+/// Preserves original bytes in `src_<id>` and materializes typed `tbl_<id>` + full profile.
 pub fn Workspace.import_file(mut ws: Workspace, path: str, settings: ImportSettings) -> DatasetMeta needs { duckdb.Native, std.sys.Fs } fails { EngineError } {
     let fmt = detect_file_format(path)
     let id = sanitize_id(ws.next_seq)
@@ -84,7 +86,6 @@ pub fn Workspace.import_file(mut ws: Workspace, path: str, settings: ImportSetti
             raw_headers = move report.headers
             let norm = normalize_headers(raw_headers)
             let delim_str = single_byte_str(report.delimiter)
-            // Native DuckDB bulk CSV ingestion with explicit VARCHAR schema to preserve leading zeros & original bytes
             let col_defs = std.bytes.Bytes.new()
             col_defs.push_str("{")
             for i in 0..norm.len() {
@@ -96,7 +97,6 @@ pub fn Workspace.import_file(mut ws: Workspace, path: str, settings: ImportSetti
             let cols_map = col_defs.to_str() ?? "{}"
             let sql = "CREATE OR REPLACE TABLE ${duckdb.quote_ident(src_tbl)} AS SELECT * FROM read_csv(${duckdb.quote_literal(path)}, header=true, auto_detect=false, strict_mode=true, parallel=true, delim=${duckdb.quote_literal(delim_str)}, columns=${cols_map})"
             ws.db.exec(sql) catch {
-                // Fallback to auto_detect=true for edge-case quoting/encodings
                 _ => {
                     let fb = "CREATE OR REPLACE TABLE ${duckdb.quote_ident(src_tbl)} AS SELECT * FROM read_csv_auto(${duckdb.quote_literal(path)}, all_varchar=true, header=true, delim=${duckdb.quote_literal(delim_str)})"
                     ws.db.exec(fb) catch {
@@ -147,9 +147,30 @@ pub fn Workspace.import_file(mut ws: Workspace, path: str, settings: ImportSetti
         }
     }
 
-    let meta = build_dataset_meta(ws.db, id, name, path.clone(), src_tbl, act_tbl, fmt, raw_headers, 1, [], [])?
+    let meta = build_dataset_meta(ws.db, id, name, path.clone(), src_tbl, act_tbl, fmt, raw_headers, 1)?
     ws.datasets.push(meta.clone())
     move meta
+}
+
+/// Remove an open dataset tab, dropping its DuckDB source & active tables and clearing cache.
+pub fn Workspace.remove_dataset(mut ws: Workspace, dataset_id: str) -> bool needs { duckdb.Native } {
+    let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
+        return false
+    }
+    let src_tbl = ws.datasets[idx].source_table.clone()
+    let act_tbl = ws.datasets[idx].active_table.clone()
+    let _ = try ws.db.exec("DROP TABLE IF EXISTS ${duckdb.quote_ident(act_tbl)}")
+    let _ = try ws.db.exec("DROP TABLE IF EXISTS ${duckdb.quote_ident(src_tbl)}")
+
+    let remaining: Vec<DatasetMeta> = []
+    for i in 0..ws.datasets.len() {
+        if i != idx {
+            remaining.push(ws.datasets[i].clone())
+        }
+    }
+    ws.datasets = move remaining
+    ws.query_cache.clear()
+    true
 }
 
 priv fn single_byte_str(b: u8) -> str {
@@ -181,9 +202,6 @@ priv fn copy_with_normalized_headers(db: duckdb.Database, src_tbl: str, act_tbl:
 }
 
 /// Batched single-pass guarded full-column type inference and materialization from VARCHAR source.
-/// Probes up to 16 columns per DuckDB table scan (avoiding N separate scans on wide tables),
-/// preserves leading-zero identifiers, detects currency/percentage/int64/double/ISO dates,
-/// rejects mixed currencies or lossy parses, and keeps source nulls verbatim.
 priv fn materialize_typed_from_varchar(
     db: duckdb.Database,
     src_tbl: str,
@@ -204,7 +222,6 @@ priv fn materialize_typed_from_varchar(
     let sel = std.bytes.Bytes.new()
     sel.push_str("CREATE OR REPLACE TABLE ${duckdb.quote_ident(act_tbl)} AS SELECT row_number() OVER () AS _row_ordinal")
 
-    // Pass 1: Zero-regex guarded numeric probe (16 columns per DuckDB scan; 50x faster than RE2 regex!)
     let batch_size: u64 = 16
     let start: u64 = 0
     while start < src_cols.len() {
@@ -244,7 +261,6 @@ priv fn materialize_typed_from_varchar(
             } else if !keep_text && n_double == nonnull {
                 sel.push_str(", TRY_CAST(${clean_expr} AS DOUBLE) AS ${qdst}")
             } else if !keep_text && nonnull > 0 {
-                // Lazy Pass 2: check first non-null sample byte before paying for regex/date full scan!
                 let sres = db.query("SELECT ${clean_expr} FROM ${duckdb.quote_ident(src_tbl)} WHERE ${clean_expr} IS NOT NULL LIMIT 1") catch {
                     e => fail EngineError { message: "Sample peek failed: ${e.message}" }
                 }
@@ -319,8 +335,6 @@ pub fn build_dataset_meta(
     fmt: FileFormat,
     raw_headers: [str],
     version: u64,
-    move transforms: Vec<TransformOp>,
-    move redo_stack: Vec<TransformOp>,
 ) -> DatasetMeta needs { duckdb.Native } fails { EngineError } {
     let rc_res = db.query("SELECT COUNT(*) FROM ${duckdb.quote_ident(act_tbl)}") catch {
         e => fail EngineError { message: "Row count failed: ${e.message}" }
@@ -355,15 +369,13 @@ pub fn build_dataset_meta(
     let missing_cells: u64 = 0
     let outlier_cells: u64 = 0
 
-    // Single-pass batched column stats across all columns (1 DuckDB scan instead of N scans!)
     let stat_q = std.bytes.Bytes.with_capacity(4096)
     stat_q.push_str("SELECT ")
     for i in 0..col_names.len() {
         if i > 0 { stat_q.push_str(", ") }
         let qk = duckdb.quote_ident(col_names[i])
         let dtype = col_types[i]
-        let is_num = dtype == "BIGINT" || dtype == "UBIGINT" || dtype == "DOUBLE"
-            || dtype == "INTEGER" || dtype == "FLOAT" || dtype == "DECIMAL"
+        let is_num = is_numeric_duck_type(dtype)
         if is_num {
             stat_q.push_str("COUNT(${qk}), APPROX_COUNT_DISTINCT(${qk}), MIN(${qk})::DOUBLE, MAX(${qk})::DOUBLE, AVG(${qk})::DOUBLE")
         } else {
@@ -376,7 +388,6 @@ pub fn build_dataset_meta(
     }
     defer sr.close()
 
-    // Single bounded sample query (8,192 rows) for both KLL quantiles/outliers and distinct sample values!
     let kll_lim: u64 = if row_count > 8192 { 8192 } else { row_count }
     let samp_cols = std.bytes.Bytes.new()
     for i in 0..col_names.len() {
@@ -392,8 +403,7 @@ pub fn build_dataset_meta(
         let key = col_names[i]
         let dtype = col_types[i]
         let orig = if i < raw_headers.len() { raw_headers[i].clone() } else { key.clone() }
-        let is_num = dtype == "BIGINT" || dtype == "UBIGINT" || dtype == "DOUBLE"
-            || dtype == "INTEGER" || dtype == "FLOAT" || dtype == "DECIMAL"
+        let is_num = is_numeric_duck_type(dtype)
 
         let off = i * 5
         let non_null = sr.get_i64(off, 0).to_u64()
@@ -416,7 +426,6 @@ pub fn build_dataset_meta(
             })
         }
 
-        // Fast Blood `pkg/sketch` KLL quantile sketch + IQR outlier detection from single bounded sample!
         let p25 = 0.0
         let p50 = 0.0
         let p75 = 0.0
@@ -453,7 +462,6 @@ pub fn build_dataset_meta(
             }
         }
 
-        // Up to 12 distinct sample values extracted in-memory from single bounded sample (zero extra SQL queries!)
         let samples: Vec<str> = []
         let seen_s = Set.new<str>()
         let scan_rows = if samp_all.row_count() > 512 { 512u64 } else { samp_all.row_count() }
@@ -487,7 +495,6 @@ pub fn build_dataset_meta(
         columns.push(infer_column_profile(move prof, row_count))
     }
 
-    // Fast hash-based duplicate row detection (single 64-bit hash pass instead of N-column wide sort!)
     let dup_rows: u64 = 0
     if row_count > 1 && col_names.len() > 0 && row_count <= 250_000 {
         let cols_csv = std.bytes.Bytes.new()
@@ -540,12 +547,15 @@ pub fn build_dataset_meta(
             quality_score: qscore,
             issues: move issues,
         },
-        transforms: move transforms,
-        redo_stack: move redo_stack,
     }
     let sugs = default_suggestions(meta)
     meta.suggestions = move sugs
     move meta
+}
+
+priv fn is_numeric_duck_type(dtype: str) -> bool {
+    dtype == "BIGINT" || dtype == "UBIGINT" || dtype == "DOUBLE"
+        || dtype == "INTEGER" || dtype == "FLOAT" || dtype == "DECIMAL"
 }
 
 /// Find dataset index by ID.
@@ -558,323 +568,13 @@ pub fn Workspace.find_dataset_idx(ws: Workspace, id: str) -> Option<u64> {
     .None
 }
 
-/// Apply a reversible transformation to a dataset by appending to its transform log
-/// and replaying cleanly from its immutable source table (`src_<id>`).
-pub fn Workspace.apply_transform(mut ws: Workspace, dataset_id: str, op: TransformOp) -> DatasetMeta needs { duckdb.Native } fails { EngineError } {
-    let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
-        fail EngineError { message: "Dataset not found: ${dataset_id}" }
-    }
-    let transforms = ws.datasets[idx].transforms.clone()
-    transforms.push(op.clone())
-    ws.replay_transforms(idx, move transforms, [])?
-}
-
-/// Undo the last transformation on a dataset (replays remaining transforms from immutable source).
-pub fn Workspace.undo_transform(mut ws: Workspace, dataset_id: str) -> DatasetMeta needs { duckdb.Native } fails { EngineError } {
-    let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
-        fail EngineError { message: "Dataset not found: ${dataset_id}" }
-    }
-    let transforms = ws.datasets[idx].transforms.clone()
-    let redo = ws.datasets[idx].redo_stack.clone()
-    let popped = transforms.pop() catch {
-        _ => fail EngineError { message: "Nothing to undo" }
-    }
-    redo.push(move popped)
-    ws.replay_transforms(idx, move transforms, move redo)?
-}
-
-/// Redo the last undone transformation on a dataset.
-pub fn Workspace.redo_transform(mut ws: Workspace, dataset_id: str) -> DatasetMeta needs { duckdb.Native } fails { EngineError } {
-    let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
-        fail EngineError { message: "Dataset not found: ${dataset_id}" }
-    }
-    let transforms = ws.datasets[idx].transforms.clone()
-    let redo = ws.datasets[idx].redo_stack.clone()
-    let op = redo.pop() catch {
-        _ => fail EngineError { message: "Nothing to redo" }
-    }
-    transforms.push(op.clone())
-    ws.replay_transforms(idx, move transforms, move redo)?
-}
-
-priv fn Workspace.replay_transforms(
-    mut ws: Workspace,
-    idx: u64,
-    move transforms: Vec<TransformOp>,
-    move redo_stack: Vec<TransformOp>,
-) -> DatasetMeta needs { duckdb.Native } fails { EngineError } {
-    let meta = ws.datasets[idx].clone()
-    let raw_headers: Vec<str> = []
-    for c in meta.columns { raw_headers.push(c.original_header.clone()) }
-
-    ws.db.exec("BEGIN TRANSACTION") catch { e => fail EngineError { message: e.message } }
-    let committed = false
-    defer { if !committed { let _ = try ws.db.exec("ROLLBACK") } }
-
-    // 1. Rebuild clean typed base from immutable source table
-    match meta.format {
-        .Csv | .Tsv | .Xlsx => {
-            let desc = ws.db.query("DESCRIBE ${duckdb.quote_ident(meta.source_table)}") catch {
-                e => fail EngineError { message: e.message }
-            }
-            let src_cols: Vec<str> = []
-            for r in 0..desc.row_count() { src_cols.push(desc.get_str(0, r)) }
-            desc.close()
-            let norm = normalize_headers(src_cols)
-            materialize_typed_from_varchar(ws.db, meta.source_table, meta.active_table, src_cols, norm, ImportSettings {})?
-        }
-        .Json | .Parquet => {
-            let _ = copy_with_normalized_headers(ws.db, meta.source_table, meta.active_table)?
+priv fn find_column(meta: DatasetMeta, key: str) -> Option<ColumnProfile> {
+    for c in meta.columns {
+        if c.key == key {
+            return .Some(c.clone())
         }
     }
-
-    // 2. Replay each transform deterministically
-    let qt = duckdb.quote_ident(meta.active_table)
-    for op in transforms {
-        if op.kind == "drop_duplicates" {
-            let desc = ws.db.query("DESCRIBE ${qt}") catch { e => fail EngineError { message: e.message } }
-            let cols = std.bytes.Bytes.new()
-            let first = true
-            for r in 0..desc.row_count() {
-                let cn = desc.get_str(0, r)
-                if cn == "_row_ordinal" { continue }
-                if !first { cols.push_str(", ") }
-                first = false
-                cols.push_str(duckdb.quote_ident(cn))
-            }
-            desc.close()
-            let cstr = cols.to_str() ?? "*"
-            ws.db.exec("CREATE OR REPLACE TABLE ${qt} AS SELECT row_number() OVER () AS _row_ordinal, * FROM (SELECT DISTINCT ${cstr} FROM ${qt})") catch {
-                e => fail EngineError { message: "drop_duplicates failed: ${e.message}" }
-            }
-        } else if op.kind == "filter_out_null" {
-            let qc = duckdb.quote_ident(op.column)
-            ws.db.exec("CREATE OR REPLACE TABLE ${qt} AS SELECT * FROM ${qt} WHERE ${qc} IS NOT NULL") catch {
-                e => fail EngineError { message: "filter_out_null failed: ${e.message}" }
-            }
-        } else if op.kind == "fill_null" {
-            let qc = duckdb.quote_ident(op.column)
-            ws.db.exec("UPDATE ${qt} SET ${qc} = COALESCE(${qc}, ${duckdb.quote_literal(op.arg1)}) WHERE ${qc} IS NULL") catch {
-                e => fail EngineError { message: "fill_null failed: ${e.message}" }
-            }
-        } else if op.kind == "trim" {
-            let qc = duckdb.quote_ident(op.column)
-            ws.db.exec("UPDATE ${qt} SET ${qc} = TRIM(CAST(${qc} AS VARCHAR)) WHERE ${qc} IS NOT NULL") catch {
-                e => fail EngineError { message: "trim failed: ${e.message}" }
-            }
-        } else if op.kind == "drop_col" {
-            let qc = duckdb.quote_ident(op.column)
-            ws.db.exec("ALTER TABLE ${qt} DROP COLUMN ${qc}") catch {
-                e => fail EngineError { message: "drop_col failed: ${e.message}" }
-            }
-        } else if op.kind == "rename_col" {
-            let qc = duckdb.quote_ident(op.column)
-            let qnew = duckdb.quote_ident(op.arg1)
-            ws.db.exec("ALTER TABLE ${qt} RENAME COLUMN ${qc} TO ${qnew}") catch {
-                e => fail EngineError { message: "rename_col failed: ${e.message}" }
-            }
-        } else if op.kind == "calc_col" {
-            // Safe expression validation: forbid semicolons/comments/DDL keywords
-            validate_safe_expr(op.arg1)?
-            let qnew = duckdb.quote_ident(op.column)
-            ws.db.exec("CREATE OR REPLACE TABLE ${qt} AS SELECT *, (${op.arg1}) AS ${qnew} FROM ${qt}") catch {
-                e => fail EngineError { message: "Calculated column '${op.column}' failed: ${e.message}" }
-            }
-        }
-    }
-
-    let updated = build_dataset_meta(
-        ws.db,
-        meta.id,
-        meta.name,
-        meta.source_path,
-        meta.source_table,
-        meta.active_table,
-        meta.format,
-        raw_headers,
-        meta.version + 1,
-        move transforms,
-        move redo_stack,
-    )?
-    ws.db.exec("COMMIT") catch { e => fail EngineError { message: e.message } }
-    committed = true
-    ws.datasets[idx] = updated.clone()
-    move updated
-}
-
-priv fn is_allowed_calc_func(name: str) -> bool {
-    name == "abs" || name == "round" || name == "ceil" || name == "ceiling" || name == "floor"
-        || name == "sqrt" || name == "ln" || name == "log" || name == "log10" || name == "log2"
-        || name == "pow" || name == "power" || name == "exp" || name == "mod" || name == "sign"
-        || name == "coalesce" || name == "nullif" || name == "ifnull" || name == "greatest" || name == "least"
-        || name == "lower" || name == "upper" || name == "trim" || name == "ltrim" || name == "rtrim"
-        || name == "length" || name == "substr" || name == "substring" || name == "concat" || name == "replace"
-        || name == "left" || name == "right" || name == "cast" || name == "try_cast" || name == "if"
-        || name == "year" || name == "month" || name == "day" || name == "quarter" || name == "date_part"
-        || name == "strftime" || name == "datediff" || name == "date_diff"
-}
-
-priv fn is_banned_sql_word(word: str) -> bool {
-    word == "drop" || word == "delete" || word == "insert" || word == "update" || word == "alter"
-        || word == "create" || word == "copy" || word == "attach" || word == "detach" || word == "pragma"
-        || word == "call" || word == "load" || word == "install" || word == "export" || word == "import"
-        || word == "select" || word == "from" || word == "union" || word == "into" || word == "execute"
-        || word == "set" || word == "grant" || word == "revoke"
-}
-
-/// Strict allowlist expression validator for calculated columns.
-/// Prevents SQL injection, multi-statement execution, comments, subqueries, and file/env table functions
-/// (such as `read_text`, `read_blob`, `glob`, `getenv`, `read_csv`, `read_parquet`).
-priv fn validate_safe_expr(expr: str) fails { EngineError } {
-    if expr.is_empty() || expr.len() > 512 {
-        fail EngineError { message: "Calculated column expression must be 1..512 bytes" }
-    }
-    if expr.contains(";") || expr.contains("--") || expr.contains("/*") || expr.contains("*/") || expr.contains("$") {
-        fail EngineError { message: "Unsafe expression rejected: ${expr}" }
-    }
-    let bytes = std.bytes.of_str(expr)
-    let n = bytes.len()
-    let i: u64 = 0
-    while i < n {
-        let b = bytes[i]
-        if b == 0u8 || b == 10u8 || b == 13u8 {
-            fail EngineError { message: "Control character rejected in expression" }
-        }
-        // Skip single-quoted string literals safely
-        if b == 39u8 {
-            i += 1
-            while i < n {
-                if bytes[i] == 39u8 {
-                    if i + 1 < n && bytes[i + 1] == 39u8 {
-                        i += 2
-                        continue
-                    }
-                    i += 1
-                    break
-                }
-                i += 1
-            }
-            continue
-        }
-        // Scan identifier / keyword / function call name
-        let is_start = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
-        if is_start {
-            let tok_buf = std.bytes.Bytes.new()
-            while i < n {
-                let c = bytes[i]
-                let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
-                if !ok { break }
-                tok_buf.push_byte(c)
-                i += 1
-            }
-            let raw_tok = tok_buf.to_str() ?? ""
-            let tok = to_lower_str(raw_tok)
-            if is_banned_sql_word(tok) {
-                fail EngineError { message: "Disallowed SQL keyword '${raw_tok}' in expression" }
-            }
-            // Peek past whitespace to see if this identifier is invoked as a function `ident(`
-            let k = i
-            while k < n && (bytes[k] == 32u8 || bytes[k] == 9u8) { k += 1 }
-            if k < n && bytes[k] == 40u8 {
-                if !is_allowed_calc_func(tok) {
-                    fail EngineError { message: "Function '${raw_tok}(...)' is not in the safe calculated-column allowlist" }
-                }
-            }
-            continue
-        }
-        i += 1
-    }
-}
-
-/// Join two imported datasets into a new combined dataset in the workspace.
-pub fn Workspace.join_datasets(
-    mut ws: Workspace,
-    left_id: str,
-    right_id: str,
-    left_key: str,
-    right_key: str,
-    kind: JoinKind,
-    out_name: str,
-) -> DatasetMeta needs { duckdb.Native } fails { EngineError } {
-    let .Some(li) = ws.find_dataset_idx(left_id) else {
-        fail EngineError { message: "Left dataset not found: ${left_id}" }
-    }
-    let .Some(ri) = ws.find_dataset_idx(right_id) else {
-        fail EngineError { message: "Right dataset not found: ${right_id}" }
-    }
-    let lt = ws.datasets[li].active_table.clone()
-    let rt = ws.datasets[ri].active_table.clone()
-    let id = sanitize_id(ws.next_seq)
-    ws.next_seq += 1
-    let src_tbl = "src_${id}"
-    let act_tbl = "tbl_${id}"
-
-    let jkw = match kind {
-        .Inner => "INNER JOIN"
-        .Left => "LEFT JOIN"
-        .Right => "RIGHT JOIN"
-        .Full => "FULL OUTER JOIN"
-    }
-
-    // Select non-colliding columns from both tables
-    let seen = Set.new<str>()
-    let sel = std.bytes.Bytes.new()
-    sel.push_str("SELECT ")
-    let first = true
-    for c in ws.datasets[li].columns {
-        if !first { sel.push_str(", ") }
-        first = false
-        let q = duckdb.quote_ident(c.key)
-        sel.push_str("l.${q} AS ${q}")
-        let _ = seen.insert(c.key.clone())
-    }
-    for c in ws.datasets[ri].columns {
-        if c.key == right_key && right_key == left_key { continue }
-        if !first { sel.push_str(", ") }
-        first = false
-        let q = duckdb.quote_ident(c.key)
-        let alias = if seen.contains(c.key) { "r_${c.key}" } else { c.key.clone() }
-        sel.push_str("r.${q} AS ${duckdb.quote_ident(alias)}")
-        let _ = seen.insert(move alias)
-    }
-    let join_sql = "CREATE OR REPLACE TABLE ${duckdb.quote_ident(src_tbl)} AS ${sel.to_str() ?? "SELECT *"} FROM ${duckdb.quote_ident(lt)} l ${jkw} ${duckdb.quote_ident(rt)} r ON l.${duckdb.quote_ident(left_key)} = r.${duckdb.quote_ident(right_key)}"
-    ws.db.exec(join_sql) catch {
-        e => fail EngineError { message: "Join failed: ${e.message}" }
-    }
-    let raw_headers = copy_with_normalized_headers(ws.db, src_tbl, act_tbl)?
-    let meta = build_dataset_meta(ws.db, id, out_name.clone(), "join://${left_id}+${right_id}", src_tbl, act_tbl, .Parquet, raw_headers, 1, [], [])?
-    ws.datasets.push(meta.clone())
-    move meta
-}
-
-/// Union two compatible datasets into a new combined dataset.
-pub fn Workspace.union_datasets(
-    mut ws: Workspace,
-    left_id: str,
-    right_id: str,
-    out_name: str,
-) -> DatasetMeta needs { duckdb.Native } fails { EngineError } {
-    let .Some(li) = ws.find_dataset_idx(left_id) else {
-        fail EngineError { message: "Left dataset not found: ${left_id}" }
-    }
-    let .Some(ri) = ws.find_dataset_idx(right_id) else {
-        fail EngineError { message: "Right dataset not found: ${right_id}" }
-    }
-    let lt = ws.datasets[li].active_table.clone()
-    let rt = ws.datasets[ri].active_table.clone()
-    let id = sanitize_id(ws.next_seq)
-    ws.next_seq += 1
-    let src_tbl = "src_${id}"
-    let act_tbl = "tbl_${id}"
-
-    let sql = "CREATE OR REPLACE TABLE ${duckdb.quote_ident(src_tbl)} AS SELECT * EXCLUDE (_row_ordinal) FROM ${duckdb.quote_ident(lt)} UNION ALL BY NAME SELECT * EXCLUDE (_row_ordinal) FROM ${duckdb.quote_ident(rt)}"
-    ws.db.exec(sql) catch {
-        e => fail EngineError { message: "Union failed: ${e.message}" }
-    }
-    let raw_headers = copy_with_normalized_headers(ws.db, src_tbl, act_tbl)?
-    let meta = build_dataset_meta(ws.db, id, out_name.clone(), "union://${left_id}+${right_id}", src_tbl, act_tbl, .Parquet, raw_headers, 1, [], [])?
-    ws.datasets.push(meta.clone())
-    move meta
+    .None
 }
 
 /// Build safe parameterized WHERE clause from FilterSpec list (SQL-injection-proof).
@@ -887,8 +587,7 @@ pub fn build_where_clause(meta: DatasetMeta, filters: [FilterSpec], mut params: 
             fail EngineError { message: "Filter column '${f.column}' not found" }
         }
         let qcol = duckdb.quote_ident(col.key)
-        let is_num = col.duck_type == "BIGINT" || col.duck_type == "UBIGINT" || col.duck_type == "DOUBLE"
-            || col.duck_type == "INTEGER" || col.duck_type == "FLOAT" || col.duck_type == "DECIMAL"
+        let is_num = is_numeric_duck_type(col.duck_type)
         match f.op {
             .Eq => {
                 if is_num {
@@ -980,20 +679,10 @@ pub fn build_where_clause(meta: DatasetMeta, filters: [FilterSpec], mut params: 
     " WHERE ${std.text.join(parts, " AND ")}"
 }
 
-priv fn find_column(meta: DatasetMeta, key: str) -> Option<ColumnProfile> {
-    for c in meta.columns {
-        if c.key == key {
-            return .Some(c.clone())
-        }
-    }
-    .None
-}
-
-/// Deterministic analytical aggregation engine (exact Analytico parity).
-/// Handles overall-answer charts, grouped aggregations, time bucketing, Top-N + exact `"Others"`
-/// tail aggregation (computed directly on source rows, never average-of-averages), and parameterized filters.
-/// Caches exact results keyed by `(dataset_id, dataset_version, query_json)` so repeated queries are sub-ms
-/// while automatically invalidating on any data transform, undo/redo, or refresh.
+/// Deterministic analytical aggregation engine with warm result caching.
+/// Supports overall-answer charts, grouped aggregations, time bucketing, Top-N + exact `"Others"`
+/// tail aggregation (computed on source rows, never average-of-averages), parameterized filters,
+/// and multi-series comparisons via `compare_by`.
 pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateResult needs { duckdb.Native } fails { EngineError } {
     let .Some(idx) = ws.find_dataset_idx(q.dataset_id) else {
         fail EngineError { message: "Dataset not found: ${q.dataset_id}" }
@@ -1013,7 +702,6 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
         fail EngineError { message: "At least one measure column is required for ${agg_label(q.aggregation)}" }
     }
 
-    // Validate measure columns (guard against summing/averaging non-numeric or identifier columns)
     let y_labels: Vec<str> = []
     for yk in q.y_axis_keys {
         if !is_overall && yk == q.x_axis_key {
@@ -1034,7 +722,6 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
     let params: Vec<duckdb.Param> = []
     let where_sql = build_where_clause(meta, q.filters, mut params)?
 
-    // Count total matched rows
     let cnt_res = ws.db.query_params("SELECT COUNT(*) FROM ${qt}${where_sql}", params) catch {
         e => fail EngineError { message: "Matched row count failed: ${e.message}" }
     }
@@ -1094,7 +781,7 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
         return overall_out
     }
 
-    // 2. Grouped aggregation
+    // 2. Grouped aggregation (single-series or multi-series compare_by)
     let .Some(xc) = find_column(meta, q.x_axis_key) else {
         fail EngineError { message: "X-axis column '${q.x_axis_key}' not found" }
     }
@@ -1117,20 +804,106 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
     }
 
     let eff_limit = if q.limit == 0 || q.limit > 500 {
-        if q.limit == 0 || q.limit > 500 {
-            warnings.push("Chart results capped at 500 groups")
-        }
+        warnings.push("Chart results capped at 500 groups")
         500u64
     } else {
         q.limit
     }
 
+    // 2a. Multi-series comparison (`compare_by`)
+    if !q.compare_by.is_empty() {
+        let .Some(cc) = find_column(meta, q.compare_by) else {
+            fail EngineError { message: "Comparison column '${q.compare_by}' not found" }
+        }
+        if cc.key == xc.key {
+            fail EngineError { message: "compare_by column '${cc.key}' must differ from x_axis_key" }
+        }
+        let comp_expr = "COALESCE(CAST(${duckdb.quote_ident(cc.key)} AS VARCHAR), '(Missing)')"
+        let primary_agg_raw = if count_rows {
+            "COUNT(*)"
+        } else if q.aggregation == .Count {
+            "COUNT(${duckdb.quote_ident(q.y_axis_keys[0])})"
+        } else {
+            "${fn_sql}(${duckdb.quote_ident(q.y_axis_keys[0])}::DOUBLE)"
+        }
+
+        let top_sql = "SELECT ${comp_expr} AS s_lbl, ${primary_agg_raw}::DOUBLE AS s_val FROM ${qt}${where_sql} GROUP BY 1 ORDER BY s_val DESC NULLS LAST, s_lbl ASC LIMIT 6"
+        let sres = ws.db.query_params(top_sql, params) catch {
+            e => fail EngineError { message: "Comparison series discovery failed: ${e.message}" }
+        }
+        let series_labels: Vec<str> = []
+        for r in 0..sres.row_count() {
+            series_labels.push(sres.get_str(0, r))
+        }
+        sres.close()
+
+        if !series_labels.is_empty() {
+            let sel_parts: Vec<str> = []
+            let pivot_params: Vec<duckdb.Param> = []
+            for s in 0..series_labels.len() {
+                sel_parts.push("${primary_agg_raw} FILTER (WHERE ${comp_expr} = ?)::DOUBLE AS s_${s}")
+                pivot_params.push(.Str(series_labels[s].clone()))
+            }
+            for p in params {
+                pivot_params.push(p.clone())
+            }
+            let pivot_order = if q.sort_by == .Label || is_datetime || xc.role == .Temporal {
+                "x_lbl ASC"
+            } else {
+                "s_0 DESC NULLS LAST, x_lbl ASC"
+            }
+            let pivot_sql = "SELECT ${x_expr} AS x_lbl, ${std.text.join(sel_parts, ", ")} FROM ${qt}${where_sql} GROUP BY 1 ORDER BY ${pivot_order} LIMIT ${eff_limit}"
+            let pres = ws.db.query_params(pivot_sql, pivot_params) catch {
+                e => fail EngineError { message: "Multi-series aggregation failed: ${e.message}" }
+            }
+            defer pres.close()
+
+            let points: Vec<ChartPoint> = []
+            for r in 0..pres.row_count() {
+                let lbl = pres.get_str(0, r)
+                let vals: Vec<f64> = []
+                for c in 0..series_labels.len() {
+                    vals.push(if !pres.is_null(c + 1, r) { pres.get_f64(c + 1, r) } else { 0.0 })
+                }
+                points.push(ChartPoint { label: move lbl, values: move vals, is_others: false })
+            }
+
+            let title = if !q.title.is_empty() {
+                q.title.clone()
+            } else {
+                "${agg_label(q.aggregation)} of ${y_labels[0]} by ${xc.display_name} (${cc.display_name})"
+            }
+            let multi_out = AggregateResult {
+                dataset_id: meta.id,
+                dataset_version: meta.version,
+                title,
+                chart_type: q.chart_type,
+                aggregation: q.aggregation,
+                is_overall: false,
+                count_rows,
+                x_axis_key: xc.key,
+                x_axis_label: xc.display_name,
+                y_axis_keys: if count_rows { ["__row_count__"] } else { q.y_axis_keys.clone() },
+                y_axis_labels: move y_labels,
+                series_labels: move series_labels,
+                time_bucket: eff_bucket,
+                points: move points,
+                total_matched_rows: matched_rows,
+                sql_executed: pivot_sql,
+                warnings: move warnings,
+            }
+            if ws.query_cache.len() >= 64 { ws.query_cache.clear() }
+            let _ = ws.query_cache.insert(cache_key, multi_out.clone())
+            return multi_out
+        }
+    }
+
+    // 2b. Standard grouped aggregation
     let order_clause = match q.sort_by {
         .Value => "m_0 DESC NULLS LAST, x_lbl ASC"
         .Label => "x_lbl ASC"
     }
 
-    // Execute grouped query (fetch up to eff_limit + 1 to detect if tail grouping into "Others" applies)
     let base_sql = "SELECT ${x_expr} AS x_lbl, ${agg_select} FROM ${qt}${where_sql} GROUP BY 1 ORDER BY ${order_clause}"
     let res = ws.db.query_params("${base_sql} LIMIT ${eff_limit + 1}", params) catch {
         e => fail EngineError { message: "Grouped aggregation failed: ${e.message}" }
@@ -1153,7 +926,6 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
     }
     res.close()
 
-    // Exact source-row aggregation for "Others" tail (never average-of-averages!)
     let others_lbl = ""
     if has_tail {
         others_lbl = choose_others_label(kept_labels)
@@ -1199,6 +971,17 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
         x_axis_label: xc.display_name,
         y_axis_keys: if count_rows { ["__row_count__"] } else { q.y_axis_keys.clone() },
         y_axis_labels: move y_labels,
+        series_labels: if q.y_axis_keys.len() > 1 {
+            let sl: Vec<str> = []
+            for yk in q.y_axis_keys {
+                if find_column(meta, yk) is .Some(yc) {
+                    sl.push(yc.display_name.clone())
+                }
+            }
+            move sl
+        } else {
+            []
+        },
         time_bucket: eff_bucket,
         others_label: others_lbl,
         points: move points,
@@ -1226,7 +1009,356 @@ priv fn choose_others_label(existing: [str]) -> str {
     }
 }
 
-/// Fetch a bounded page of source rows (virtualized million-row table & click-to-drill-down).
+/// Automatically build a crisp instant preview overview for a newly opened dataset:
+/// picks the single best lead chart, computes 3-4 compact QuickStats, derives 1 concrete
+/// data-backed headline takeaway, and generates 3 clickable contextual follow-up prompts.
+pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> InstantOverview needs { duckdb.Native } fails { EngineError } {
+    let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
+        fail EngineError { message: "Dataset not found: ${dataset_id}" }
+    }
+    let meta = ws.datasets[idx].clone()
+
+    let metrics: Vec<ColumnProfile> = []
+    let temps: Vec<ColumnProfile> = []
+    let cats: Vec<ColumnProfile> = []
+    for c in meta.columns {
+        if c.automatic_measure { metrics.push(c.clone()) }
+        else if c.role == .Temporal { temps.push(c.clone()) }
+        else if c.role == .Categorical && c.unique_count >= 2 && c.unique_count <= 50 { cats.push(c.clone()) }
+    }
+
+    // 1. Pick the single best lead chart
+    let query = if temps.len() > 0 && metrics.len() > 0 {
+        let t = temps[0]
+        let m = metrics[0]
+        let agg = m.preferred_agg
+        AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: t.key.clone(),
+            y_axis_keys: [m.key.clone()],
+            aggregation: agg,
+            chart_type: .Line,
+            limit: 50,
+            sort_by: .Label,
+            group_others: false,
+            title: "${agg_label(agg)} ${m.display_name} over ${t.display_name}",
+        }
+    } else if cats.len() > 0 && metrics.len() > 0 {
+        let cat = cats[0]
+        let m = metrics[0]
+        let agg = m.preferred_agg
+        AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: cat.key.clone(),
+            y_axis_keys: [m.key.clone()],
+            aggregation: agg,
+            chart_type: .Bar,
+            limit: 12,
+            sort_by: .Value,
+            group_others: false,
+            title: "${agg_label(agg)} ${m.display_name} by ${cat.display_name}",
+        }
+    } else if metrics.len() >= 2 {
+        let m0 = metrics[0]
+        let m1 = metrics[1]
+        AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: m0.key.clone(),
+            y_axis_keys: [m1.key.clone()],
+            aggregation: .Mean,
+            chart_type: .Scatter,
+            limit: 100,
+            sort_by: .Label,
+            group_others: false,
+            title: "${m1.display_name} vs ${m0.display_name}",
+        }
+    } else if cats.len() > 0 {
+        let cat = cats[0]
+        AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: cat.key.clone(),
+            y_axis_keys: [],
+            aggregation: .Count,
+            chart_type: .Bar,
+            limit: 12,
+            sort_by: .Value,
+            group_others: false,
+            title: "Count by ${cat.display_name}",
+        }
+    } else {
+        default_chart_query(meta)
+    }
+
+    // 2. Run lead chart query (populates warm cache for instant chart render)
+    let agg_res = try ws.aggregate(query.clone())
+    let agg_opt: Option<AggregateResult> = match agg_res {
+        .Ok(r) => .Some(move r)
+        .Err(_) => .None
+    }
+
+    // 3. Build 3-4 compact QuickStats
+    let stats: Vec<QuickStat> = []
+    stats.push(QuickStat {
+        label: "Rows",
+        value: meta.row_count.to_f64(),
+        formatted: format_stat_number(meta.row_count.to_f64(), .Number),
+        format: .Number,
+        sublabel: "${meta.columns.len()} columns",
+    })
+
+    if metrics.len() > 0 {
+        let m = metrics[0]
+        let mval = if m.preferred_agg == .Sum {
+            m.numeric_mean * m.non_null_count.to_f64()
+        } else {
+            m.numeric_mean
+        }
+        let mlbl = if m.preferred_agg == .Sum {
+            "Total ${m.display_name}"
+        } else {
+            "Avg ${m.display_name}"
+        }
+        stats.push(QuickStat {
+            label: mlbl,
+            value: mval,
+            formatted: format_stat_number(mval, m.format),
+            format: m.format,
+            sublabel: "${format_stat_number(m.numeric_min, m.format)}–${format_stat_number(m.numeric_max, m.format)}",
+        })
+    }
+
+    if agg_opt is .Some(res) && res.points.len() > 0 && !res.is_overall {
+        let best_idx: u64 = 0
+        let best_val = if res.points[0].values.len() > 0 { res.points[0].values[0] } else { 0.0 }
+        for i in 1..res.points.len() {
+            let v = if res.points[i].values.len() > 0 { res.points[i].values[0] } else { 0.0 }
+            if v > best_val {
+                best_val = v
+                best_idx = i
+            }
+        }
+        let pfmt = if metrics.len() > 0 && !res.count_rows { metrics[0].format } else { ColumnFormat.Number }
+        stats.push(QuickStat {
+            label: "Peak ${res.x_axis_label}",
+            value: best_val,
+            formatted: format_stat_number(best_val, pfmt),
+            format: pfmt,
+            sublabel: res.points[best_idx].label.clone(),
+        })
+    }
+
+    let total_cells = meta.row_count * meta.columns.len()
+    let missing_pct = if total_cells == 0 {
+        0.0
+    } else {
+        meta.health.missing_cells.to_f64() * 100.0 / total_cells.to_f64()
+    }
+    if meta.health.missing_cells > 0 {
+        stats.push(QuickStat {
+            label: "Missing",
+            value: missing_pct,
+            formatted: "${format_one_decimal(missing_pct)}%",
+            format: .Percentage,
+            sublabel: "${meta.health.missing_cells} cells",
+        })
+    } else {
+        let sub = if meta.health.outlier_cells > 0 {
+            "${meta.health.outlier_cells} outliers"
+        } else {
+            "No missing values"
+        }
+        stats.push(QuickStat {
+            label: "Completeness",
+            value: 100.0,
+            formatted: "100%",
+            format: .Percentage,
+            sublabel: sub,
+        })
+    }
+
+    // 4. Derive 1 concrete data-backed headline takeaway
+    let headline = derive_headline_insight(meta, query, agg_opt, metrics)
+
+    // 5. Build 3 short, punchy clickable contextual follow-up prompts (<= 28 chars target)
+    let follow_ups: Vec<str> = []
+    if cats.len() > 0 && metrics.len() > 0 && query.x_axis_key != cats[0].key {
+        follow_ups.push("${metrics[0].display_name} by ${cats[0].display_name}")
+    }
+    if temps.len() > 0 && metrics.len() > 0 && query.x_axis_key != temps[0].key && follow_ups.len() < 3 {
+        follow_ups.push("${metrics[0].display_name} over ${temps[0].display_name}")
+    }
+    if metrics.len() >= 2 && follow_ups.len() < 3 {
+        follow_ups.push("Compare ${metrics[1].display_name} vs ${metrics[0].display_name}")
+    }
+    if cats.len() > 0 && follow_ups.len() < 3 {
+        follow_ups.push("Top 5 ${cats[0].display_name}")
+    }
+    if meta.health.outlier_cells > 0 && follow_ups.len() < 3 {
+        follow_ups.push("Show table")
+    }
+    if follow_ups.len() < 3 {
+        follow_ups.push("Line chart")
+    }
+    if follow_ups.len() < 3 {
+        for s in meta.suggestions {
+            if follow_ups.len() >= 3 { break }
+            follow_ups.push(s.clone())
+        }
+    }
+    while follow_ups.len() > 3 {
+        let _ = try follow_ups.pop()
+    }
+
+    InstantOverview {
+        query,
+        headline_insight: headline,
+        stats: move stats,
+        follow_ups: move follow_ups,
+    }
+}
+
+priv fn derive_headline_insight(
+    meta: DatasetMeta,
+    query: AggregateQuery,
+    agg_opt: Option<AggregateResult>,
+    metrics: [ColumnProfile],
+) -> str {
+    let pfmt = if metrics.len() > 0 && query.aggregation != .Count { metrics[0].format } else { ColumnFormat.Number }
+    let .Some(res) = agg_opt else {
+        return "${meta.row_count} rows across ${meta.columns.len()} columns, ready to explore."
+    }
+    if res.points.is_empty() {
+        return "${meta.row_count} rows loaded from ${meta.name}."
+    }
+
+    let y_name = if res.y_axis_labels.len() > 0 { res.y_axis_labels[0] } else { "Rows" }
+
+    if query.chart_type == .Line && res.points.len() >= 2 {
+        let first = res.points[0]
+        let last = res.points[res.points.len() - 1]
+        let v0 = if first.values.len() > 0 { first.values[0] } else { 0.0 }
+        let v1 = if last.values.len() > 0 { last.values[0] } else { 0.0 }
+        let dir = if v1 > v0 { "rose" } else if v1 < v0 { "fell" } else { "held steady" }
+        let delta_str = if v0 != 0.0 {
+            let pct = (v1 - v0) * 100.0 / (if v0 < 0.0 { -v0 } else { v0 })
+            let sign = if pct > 0.0 { "+" } else { "" }
+            " (${sign}${format_one_decimal(pct)}%)"
+        } else {
+            ""
+        }
+        return "${agg_label(res.aggregation)} ${y_name} ${dir} from ${format_stat_number(v0, pfmt)} to ${format_stat_number(v1, pfmt)}${delta_str} across ${first.label}–${last.label}."
+    }
+
+    if (query.chart_type == .Bar || query.chart_type == .Pie) && res.points.len() >= 2 {
+        let top = res.points[0]
+        let last = res.points[res.points.len() - 1]
+        let tv = if top.values.len() > 0 { top.values[0] } else { 0.0 }
+        let lv = if last.values.len() > 0 { last.values[0] } else { 0.0 }
+        if res.aggregation == .Sum || res.aggregation == .Count {
+            let total = 0.0
+            for p in res.points {
+                if p.values.len() > 0 { total += p.values[0] }
+            }
+            if total > 0.0 {
+                let share = tv * 100.0 / total
+                return "${top.label} leads ${y_name} at ${format_stat_number(tv, pfmt)} (${format_one_decimal(share)}% of top ${res.points.len()})."
+            }
+        }
+        if lv > 0.0 && tv > lv {
+            let ratio = tv / lv
+            return "${top.label} leads ${y_name} at ${format_stat_number(tv, pfmt)}, ${format_one_decimal(ratio)}x ${last.label} (${format_stat_number(lv, pfmt)})."
+        }
+        return "${top.label} leads ${y_name} at ${format_stat_number(tv, pfmt)} across ${res.points.len()} groups."
+    }
+
+    if query.chart_type == .Scatter && metrics.len() >= 2 {
+        let out_note = if meta.health.outlier_cells > 0 {
+            " with ${meta.health.outlier_cells} IQR outliers detected"
+        } else {
+            ""
+        }
+        return "Comparing ${metrics[1].display_name} against ${metrics[0].display_name} across ${meta.row_count} rows${out_note}."
+    }
+
+    let first_val = if res.points[0].values.len() > 0 { res.points[0].values[0] } else { 0.0 }
+    "${agg_label(res.aggregation)} ${y_name}: ${format_stat_number(first_val, pfmt)} across ${res.total_matched_rows} rows."
+}
+
+priv fn format_one_decimal(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 10.0 + 0.5).to_i64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if frac == 0 {
+        "${sign}${whole}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+priv fn format_stat_number(v: f64, fmt: ColumnFormat) -> str {
+    let prefix = if fmt == .Currency { "$" } else { "" }
+    if fmt == .Percentage {
+        return "${format_one_decimal(v * 100.0)}%"
+    }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let sign = if neg && av >= 0.05 { "-" } else { "" }
+    if av >= 1_000_000_000.0 {
+        return "${sign}${prefix}${format_one_decimal(av / 1_000_000_000.0)}B"
+    }
+    if av >= 1_000_000.0 {
+        return "${sign}${prefix}${format_one_decimal(av / 1_000_000.0)}M"
+    }
+    if av >= 10_000.0 {
+        return "${sign}${prefix}${format_one_decimal(av / 1_000.0)}K"
+    }
+    if av >= 100.0 {
+        let rounded = (av + 0.5).to_i64()
+        return "${sign}${prefix}${rounded}"
+    }
+    "${sign}${prefix}${format_one_decimal(av)}"
+}
+
+/// Fast unfiltered windowed row fetch for `ui.VList`.
+pub fn Workspace.fetch_rows(ws: Workspace, dataset_id: str, offset: u64, limit: u64) -> RowPage needs { duckdb.Native } fails { EngineError } {
+    fetch_rows_impl(ws, dataset_id, [], "", false, offset, limit)?
+}
+
+/// Fast filtered & sorted windowed row fetch for virtualized `ui.VList` tables.
+pub fn Workspace.fetch_rows_filtered(
+    mut ws: Workspace,
+    dataset_id: str,
+    filters: Vec<FilterSpec>,
+    sort_col: str,
+    sort_desc: bool,
+    offset: u64,
+    limit: u64,
+) -> RowPage needs { duckdb.Native } fails { EngineError } {
+    fetch_rows_impl(ws, dataset_id, filters, sort_col, sort_desc, offset, limit)?
+}
+
+/// Click-to-drill-down rows backing a chart bar, line point, or slice.
+pub fn Workspace.drilldown_rows(
+    ws: Workspace,
+    dataset_id: str,
+    x_col: str,
+    x_val: str,
+    filters: [FilterSpec],
+    offset: u64,
+    limit: u64,
+) -> RowPage needs { duckdb.Native } fails { EngineError } {
+    let combined: Vec<FilterSpec> = []
+    for f in filters { combined.push(f.clone()) }
+    if !x_col.is_empty() {
+        combined.push(FilterSpec { column: x_col.clone(), op: .Eq, value: x_val.clone() })
+    }
+    fetch_rows_impl(ws, dataset_id, combined, "", false, offset, limit)?
+}
+
+/// Compatibility helper wrapping `fetch_rows_impl`.
 pub fn Workspace.fetch_page(
     ws: Workspace,
     dataset_id: str,
@@ -1236,6 +1368,18 @@ pub fn Workspace.fetch_page(
     sort_col: str,
     sort_desc: bool,
 ) -> RowPage needs { duckdb.Native } fails { EngineError } {
+    fetch_rows_impl(ws, dataset_id, filters, sort_col, sort_desc, offset, limit)?
+}
+
+priv fn fetch_rows_impl(
+    ws: Workspace,
+    dataset_id: str,
+    filters: [FilterSpec],
+    sort_col: str,
+    sort_desc: bool,
+    offset: u64,
+    limit: u64,
+) -> RowPage needs { duckdb.Native } fails { EngineError } {
     let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
         fail EngineError { message: "Dataset not found: ${dataset_id}" }
     }
@@ -1244,11 +1388,16 @@ pub fn Workspace.fetch_page(
     let params: Vec<duckdb.Param> = []
     let where_sql = build_where_clause(meta, filters, mut params)?
 
-    let cnt_res = ws.db.query_params("SELECT COUNT(*) FROM ${qt}${where_sql}", params) catch {
-        e => fail EngineError { message: "Page count failed: ${e.message}" }
+    let total_rows = if filters.is_empty() {
+        meta.row_count
+    } else {
+        let cnt_res = ws.db.query_params("SELECT COUNT(*) FROM ${qt}${where_sql}", params) catch {
+            e => fail EngineError { message: "Page count failed: ${e.message}" }
+        }
+        let tr = cnt_res.get_i64(0, 0).to_u64()
+        cnt_res.close()
+        tr
     }
-    let total_rows = cnt_res.get_i64(0, 0).to_u64()
-    cnt_res.close()
 
     let cols: Vec<str> = []
     let sel = std.bytes.Bytes.new()
@@ -1290,7 +1439,6 @@ pub fn Workspace.fetch_page(
 }
 
 /// Export an active dataset (with optional filters) to RFC-4180 CSV bytes using Blood's `pkg/csv`.
-/// Streams directly from DuckDB up to `max_rows` (default 250,000; hard cap 1,000,000) without the UI page limit.
 pub fn Workspace.export_csv_bytes(ws: Workspace, dataset_id: str, filters: [FilterSpec], max_rows: u64) -> Vec<u8> needs { duckdb.Native } fails { EngineError } {
     let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
         fail EngineError { message: "Dataset not found: ${dataset_id}" }
@@ -1339,36 +1487,12 @@ pub fn Workspace.export_csv_bytes(ws: Workspace, dataset_id: str, filters: [Filt
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Extract numeric vectors from a dataset column for native Blood statistical analysis / clustering.
-pub fn Workspace.extract_numeric_column(ws: Workspace, dataset_id: str, column: str, max_rows: u64) -> Vec<f64> needs { duckdb.Native } fails { EngineError } {
-    ws.extract_filtered_column(dataset_id, column, max_rows, [])?
+/// Write dataset (with optional filters) directly to disk via DuckDB COPY. Refuses source overwrite.
+pub fn Workspace.export_csv(ws: Workspace, id: str, filters: [FilterSpec], path: str) needs { duckdb.Native } fails { EngineError } {
+    ws.write_csv(id, filters, path)?
 }
 
-pub fn Workspace.extract_filtered_column(ws: Workspace, dataset_id: str, column: str, max_rows: u64, filters: [FilterSpec]) -> Vec<f64> needs { duckdb.Native } fails { EngineError } {
-    let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
-        fail EngineError { message: "Dataset not found: ${dataset_id}" }
-    }
-    let meta = ws.datasets[idx].clone()
-    let .Some(col) = find_column(meta, column) else {
-        fail EngineError { message: "Column not found: ${column}" }
-    }
-    let lim = if max_rows == 0 { 100_000 } else { max_rows }
-    let params: Vec<duckdb.Param> = []
-    let where_sql = build_where_clause(meta, filters, mut params)?
-    let conjunction = if where_sql.is_empty() { " WHERE " } else { " AND " }
-    let res = ws.db.query_params("SELECT ${duckdb.quote_ident(col.key)}::DOUBLE FROM ${duckdb.quote_ident(meta.active_table)}${where_sql}${conjunction}${duckdb.quote_ident(col.key)} IS NOT NULL LIMIT ${lim}", params) catch {
-        e => fail EngineError { message: "Extract column failed: ${e.message}" }
-    }
-    defer res.close()
-    res.extract_f64_nonnull(0)
-}
-
-pub fn Workspace.restore_steps(mut ws: Workspace, dataset_id: str, move steps: Vec<TransformOp>) -> DatasetMeta needs { duckdb.Native } fails { EngineError } {
-    let .Some(idx) = ws.find_dataset_idx(dataset_id) else { fail EngineError { message: "Dataset unavailable" } }
-    ws.replay_transforms(idx, move steps, [])?
-}
-
-/// The destination comes from the native save dialog. Keep large exports out of the UI heap.
+/// Write dataset (with optional filters) directly to disk via DuckDB COPY. Refuses source overwrite.
 pub fn Workspace.write_csv(ws: Workspace, id: str, filters: [FilterSpec], path: str) needs { duckdb.Native } fails { EngineError } {
     let .Some(idx) = ws.find_dataset_idx(id) else { fail EngineError { message: "Dataset unavailable." } }
     for ds in ws.datasets {

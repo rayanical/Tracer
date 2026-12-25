@@ -9,29 +9,36 @@ priv fn svg_escape(s: str) -> str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }
 
-/// Render any Tracer `AggregateResult` to a crisp standalone vector SVG string.
+priv fn csv_escape(s: str) -> str {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        "\"${s.replace("\"", "\"\"")}\""
+    } else {
+        s.clone()
+    }
+}
+
+/// Render any Tracer `AggregateResult` to a crisp standalone Obsidian Optics SVG string.
 pub fn render_chart_svg(res: engine.AggregateResult, width: u64, height: u64, is_dark: bool) -> str {
     let pal = if is_dark { Palette.dark() } else { Palette.light() }
     let w = if width < 320 { 640u64 } else { width }
     let h = if height < 240 { 400u64 } else { height }
     let pf = compute_plot_frame(res, w.to_f32(), h.to_f32())
+    let ticks = compute_nice_ticks(pf.y_min, pf.y_max, 5)
 
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}\" height=\"${h}\" viewBox=\"0 0 ${w} ${h}\">\n")
     out.push_str("  <rect width=\"${w}\" height=\"${h}\" rx=\"12\" fill=\"${pal.bg_surface.hex()}\" stroke=\"${pal.border.hex()}\"/>\n")
-    // Tracer crimson accent top stripe
-    out.push_str("  <rect x=\"0\" y=\"0\" width=\"${w}\" height=\"3\" fill=\"${pal.accent.hex()}\"/>\n")
+    // Obsidian Optics crimson optical edge
+    out.push_str("  <rect x=\"0\" y=\"0\" width=\"${w}\" height=\"2\" fill=\"${pal.accent.hex()}\"/>\n")
     // Title
-    out.push_str("  <text x=\"20\" y=\"20\" fill=\"${pal.text_primary.hex()}\" font-family=\"SF Pro Display, Inter, sans-serif\" font-size=\"13\" font-weight=\"700\">${svg_escape(res.title)}</text>\n")
+    out.push_str("  <text x=\"20\" y=\"21\" fill=\"${pal.text_primary.hex()}\" font-family=\"SF Pro Display, Inter, sans-serif\" font-size=\"13\" font-weight=\"600\">${svg_escape(res.title)}</text>\n")
 
-    // Horizontal gridlines + Y ticks
-    for t in 0..=4u64 {
-        let frac = t.to_f64() / 4.0
-        let val = pf.y_min + (pf.y_max - pf.y_min) * frac
+    // Nice horizontal gridlines + Y ticks
+    for val in ticks {
         let gy = value_to_y(pf, val)
-        out.push_str("  <line x1=\"${pf.x}\" y1=\"${gy}\" x2=\"${pf.x + pf.w}\" y2=\"${gy}\" stroke=\"${pal.border.hex()}\" stroke-dasharray=\"3,3\" opacity=\"0.6\"/>\n")
+        out.push_str("  <line x1=\"${pf.x}\" y1=\"${gy}\" x2=\"${pf.x + pf.w}\" y2=\"${gy}\" stroke=\"${pal.border.hex()}\" stroke-dasharray=\"2,3\" opacity=\"0.75\"/>\n")
         let lbl = format_compact(val, .Number)
-        out.push_str("  <text x=\"${pf.x - 8.0}\" y=\"${gy + 4.0}\" text-anchor=\"end\" fill=\"${pal.text_muted.hex()}\" font-family=\"SF Mono, monospace\" font-size=\"10\">${svg_escape(lbl)}</text>\n")
+        out.push_str("  <text x=\"${pf.x - 10.0}\" y=\"${gy + 4.0}\" text-anchor=\"end\" fill=\"${pal.text_muted.hex()}\" font-family=\"SF Mono, monospace\" font-size=\"10\">${svg_escape(lbl)}</text>\n")
     }
 
     // Series geometry
@@ -54,12 +61,12 @@ pub fn render_chart_svg(res: engine.AggregateResult, width: u64, height: u64, is
                     let base_y = pf.y + pf.h
                     let first_x = pts[0].cx
                     let last_x = pts[pts.len() - 1].cx
-                    out.push_str("  <path d=\"${pstr} L ${last_x} ${base_y} L ${first_x} ${base_y} Z\" fill=\"${col.hex()}\" opacity=\"0.22\"/>\n")
+                    out.push_str("  <path d=\"${pstr} L ${last_x} ${base_y} L ${first_x} ${base_y} Z\" fill=\"${col.hex()}\" opacity=\"0.18\"/>\n")
                 }
-                out.push_str("  <path d=\"${pstr}\" fill=\"none\" stroke=\"${col.hex()}\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n")
+                out.push_str("  <path d=\"${pstr}\" fill=\"none\" stroke=\"${col.hex()}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n")
                 for p in pts {
                     if p.series_idx != 0 { continue }
-                    out.push_str("  <circle cx=\"${p.cx}\" cy=\"${p.cy}\" r=\"3.5\" fill=\"${col.hex()}\"/>\n")
+                    out.push_str("  <circle cx=\"${p.cx}\" cy=\"${p.cy}\" r=\"3\" fill=\"${col.hex()}\"/>\n")
                 }
             }
         }
@@ -67,12 +74,12 @@ pub fn render_chart_svg(res: engine.AggregateResult, width: u64, height: u64, is
             let bars = compute_bars(res, pf)
             for b in bars {
                 let col = series_color(b.series_idx, is_dark)
-                out.push_str("  <rect x=\"${b.x}\" y=\"${b.y}\" width=\"${b.w}\" height=\"${b.h}\" rx=\"3\" fill=\"${col.hex()}\"/>\n")
+                out.push_str("  <rect x=\"${b.x}\" y=\"${b.y}\" width=\"${b.w}\" height=\"${b.h}\" rx=\"4\" fill=\"${col.hex()}\"/>\n")
             }
         }
     }
 
-    // X-axis labels (decimated cleanly if many points)
+    // X-axis labels (decimated cleanly if dense)
     let n = res.points.len()
     if n > 0 {
         let step: u64 = if n > 10 { (n / 8) + 1 } else { 1 }
@@ -90,12 +97,13 @@ pub fn render_chart_svg(res: engine.AggregateResult, width: u64, height: u64, is
     out.to_str() ?? ""
 }
 
-/// Rasterize a chart directly into an RGBA8 canvas and encode PNG bytes via Blood's `pkg/image` (zero browser!).
+/// Rasterize a chart into an RGBA8 canvas and encode PNG bytes via Blood's `pkg/image`.
 pub fn render_chart_png(res: engine.AggregateResult, width: u64, height: u64, is_dark: bool) -> Vec<u8> fails { ExportError } {
     let w = if width < 320 { 640u64 } else { width }
     let h = if height < 240 { 400u64 } else { height }
     let pal = if is_dark { Palette.dark() } else { Palette.light() }
     let pf = compute_plot_frame(res, w.to_f32(), h.to_f32())
+    let ticks = compute_nice_ticks(pf.y_min, pf.y_max, 5)
 
     let pixels = Vec.with_capacity<u8>(w * h * 4)
     for _ in 0..(w * h) {
@@ -105,17 +113,15 @@ pub fn render_chart_png(res: engine.AggregateResult, width: u64, height: u64, is
         pixels.push(255u8)
     }
 
-    // Top crimson accent bar
-    fill_rect_rgba(mut pixels, w, h, 0, 0, w, 4, pal.accent)
-    // Border
+    // Optical crimson top hairline
+    fill_rect_rgba(mut pixels, w, h, 0, 0, w, 3, pal.accent)
+    // Hairline border
     fill_rect_rgba(mut pixels, w, h, 0, h - 1, w, 1, pal.border)
     fill_rect_rgba(mut pixels, w, h, 0, 0, 1, h, pal.border)
     fill_rect_rgba(mut pixels, w, h, w - 1, 0, 1, h, pal.border)
 
-    // Gridlines
-    for t in 0..=4u64 {
-        let frac = t.to_f64() / 4.0
-        let val = pf.y_min + (pf.y_max - pf.y_min) * frac
+    // Nice horizontal gridlines
+    for val in ticks {
         let gy = value_to_y(pf, val).to_u64()
         fill_rect_rgba(mut pixels, w, h, pf.x.to_u64(), gy, pf.w.to_u64(), 1, pal.border)
     }
@@ -156,6 +162,36 @@ pub fn render_chart_png(res: engine.AggregateResult, width: u64, height: u64, is
     }
 }
 
+/// Export an `AggregateResult` as a clean RFC-4180 CSV string.
+pub fn export_result_csv(res: engine.AggregateResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let x_hdr = if res.x_axis_label.is_empty() {
+        if res.x_axis_key.is_empty() { "label" } else { res.x_axis_key }
+    } else {
+        res.x_axis_label
+    }
+    out.push_str(csv_escape(x_hdr))
+    if res.y_axis_labels.is_empty() {
+        out.push_str(",value")
+    } else {
+        for lbl in res.y_axis_labels {
+            out.push_byte(44u8)
+            out.push_str(csv_escape(lbl))
+        }
+    }
+    out.push_byte(10u8)
+
+    for p in res.points {
+        out.push_str(csv_escape(p.label))
+        for v in p.values {
+            out.push_byte(44u8)
+            out.push_str("${v}")
+        }
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
 priv fn fill_rect_rgba(mut px: Vec<u8>, img_w: u64, img_h: u64, x0: u64, y0: u64, rw: u64, rh: u64, col: Rgba) {
     let x1 = if x0 + rw > img_w { img_w } else { x0 + rw }
     let y1 = if y0 + rh > img_h { img_h } else { y0 + rh }
@@ -185,150 +221,4 @@ priv fn draw_line_rgba(mut px: Vec<u8>, img_w: u64, img_h: u64, x0: i64, y0: i64
             fill_rect_rgba(mut px, img_w, img_h, x.to_u64(), y.to_u64(), 2, 2, col)
         }
     }
-}
-
-priv fn pdf_escape(s: str) -> str {
-    s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-}
-
-/// Pure-Blood PDF 1.4 vector analytical report & dashboard exporter (zero external PDF library!).
-/// Emits valid PDF objects with crimson Tracer header, vector bar/line plots, data tables, and xref table.
-pub fn export_report_pdf(title: str, dataset_name: str, charts: [engine.AggregateResult]) -> Vec<u8> {
-    let pdf = std.bytes.Bytes.with_capacity(8192)
-    let offsets: Vec<u64> = []
-    pdf.push_str("%PDF-1.4\n")
-
-    // Build page content streams (1 page per chart, or 1 cover page if empty)
-    let streams: Vec<str> = []
-    if charts.is_empty() {
-        streams.push(build_pdf_page_stream(title, dataset_name, "No charts pinned yet.", []))
-    } else {
-        for i in 0..charts.len() {
-            let ch = charts[i]
-            let rows: Vec<str> = []
-            let max_r = if ch.points.len() > 20 { 20 } else { ch.points.len() }
-            for r in 0..max_r {
-                let p = ch.points[r]
-                let v = if p.values.len() > 0 { format_compact(p.values[0], .Number) } else { "0" }
-                rows.push("${p.label}: ${v}")
-            }
-            streams.push(build_pdf_chart_page_stream(title, dataset_name, ch, rows, i + 1, charts.len()))
-        }
-    }
-
-    let n_pages = streams.len()
-    // Object numbering:
-    // 1 = Catalog, 2 = Pages, 3 = Font Helvetica, 4 = Font Helvetica-Bold
-    // For each page i (0..n_pages): page_obj = 5 + 2*i, stream_obj = 6 + 2*i
-    let total_objs = 4 + n_pages * 2
-
-    // Obj 1: Catalog
-    offsets.push(pdf.len())
-    pdf.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
-
-    // Obj 2: Pages
-    offsets.push(pdf.len())
-    pdf.push_str("2 0 obj\n<< /Type /Pages /Count ${n_pages} /Kids [")
-    for i in 0..n_pages {
-        if i > 0 { pdf.push_byte(32u8) }
-        pdf.push_str("${5 + i * 2} 0 R")
-    }
-    pdf.push_str("] >>\nendobj\n")
-
-    // Obj 3 & 4: Built-in Type1 Fonts
-    offsets.push(pdf.len())
-    pdf.push_str("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
-    offsets.push(pdf.len())
-    pdf.push_str("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n")
-
-    for i in 0..n_pages {
-        let p_id = 5 + i * 2
-        let s_id = 6 + i * 2
-        let content = streams[i]
-        offsets.push(pdf.len())
-        // Landscape A4: 842 x 595 pt
-        pdf.push_str("${p_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${s_id} 0 R >>\nendobj\n")
-        offsets.push(pdf.len())
-        pdf.push_str("${s_id} 0 obj\n<< /Length ${content.len()} >>\nstream\n")
-        pdf.push_str(content)
-        pdf.push_str("\nendstream\nendobj\n")
-    }
-
-    let xref_pos = pdf.len()
-    pdf.push_str("xref\n0 ${total_objs + 1}\n0000000000 65535 f \n")
-    for off in offsets {
-        pdf.push_str("${pad10(off)} 00000 n \n")
-    }
-    pdf.push_str("trailer\n<< /Size ${total_objs + 1} /Root 1 0 R >>\nstartxref\n${xref_pos}\n%%EOF\n")
-    std.bytes.Bytes.into_vec(move pdf)
-}
-
-priv fn pad10(v: u64) -> str {
-    let s = "${v}"
-    let out = std.bytes.Bytes.with_capacity(10)
-    if s.len() < 10 {
-        for _ in 0..(10 - s.len()) { out.push_byte(48u8) }
-    }
-    out.push_str(s)
-    out.to_str() ?? "0000000000"
-}
-
-priv fn build_pdf_page_stream(title: str, dataset: str, note: str, lines: [str]) -> str {
-    let s = std.bytes.Bytes.new()
-    // Crimson header bar (#dc1f3a -> 0.863 0.122 0.227)
-    s.push_str("0.863 0.122 0.227 rg 0 555 842 40 re f\n")
-    s.push_str("1 1 1 rg BT /F2 16 Tf 32 570 Td (TRACER  |  ${pdf_escape(title)}) Tj ET\n")
-    s.push_str("0.2 0.2 0.25 rg BT /F1 11 Tf 32 530 Td (Dataset: ${pdf_escape(dataset)}  -  ${pdf_escape(note)}) Tj ET\n")
-    let y: i64 = 500
-    for ln in lines {
-        s.push_str("BT /F1 10 Tf 32 ${y} Td (${pdf_escape(ln)}) Tj ET\n")
-        y -= 16
-    }
-    s.to_str() ?? ""
-}
-
-priv fn build_pdf_chart_page_stream(
-    report_title: str,
-    dataset: str,
-    ch: engine.AggregateResult,
-    rows: [str],
-    page_num: u64,
-    page_total: u64,
-) -> str {
-    let s = std.bytes.Bytes.new()
-    // Crimson header bar
-    s.push_str("0.863 0.122 0.227 rg 0 555 842 40 re f\n")
-    s.push_str("1 1 1 rg BT /F2 15 Tf 28 570 Td (TRACER  |  ${pdf_escape(report_title)}) Tj ET\n")
-    s.push_str("1 0.88 0.9 rg BT /F1 10 Tf 690 571 Td (Page ${page_num} of ${page_total}) Tj ET\n")
-    s.push_str("0.1 0.12 0.16 rg BT /F2 13 Tf 28 528 Td (${pdf_escape(ch.title)}) Tj ET\n")
-    s.push_str("0.4 0.43 0.48 rg BT /F1 9 Tf 28 512 Td (Dataset: ${pdf_escape(dataset)}  |  Matched rows: ${ch.total_matched_rows}  |  Aggregation: ${engine.agg_label(ch.aggregation)}) Tj ET\n")
-
-    // Vector bar plot area (left side: x=40..540, y=120..470)
-    s.push_str("0.85 0.87 0.90 RG 0.5 w 40 120 500 350 re S\n")
-    let max_v = 1.0
-    for p in ch.points {
-        if p.values.len() > 0 && p.values[0] > max_v { max_v = p.values[0] }
-    }
-    let n = if ch.points.len() > 16 { 16u64 } else { ch.points.len() }
-    if n > 0 {
-        let slot = 480.0 / n.to_f64()
-        let bw = slot * 0.65
-        for i in 0..n {
-            let v = if ch.points[i].values.len() > 0 { ch.points[i].values[0] } else { 0.0 }
-            let bh = if v > 0.0 { (v / max_v) * 320.0 } else { 2.0 }
-            let bx = 50.0 + i.to_f64() * slot
-            s.push_str("0.863 0.122 0.227 rg ${bx} 120 ${bw} ${bh} re f\n")
-        }
-    }
-
-    // Data summary table (right side: x=565..815)
-    s.push_str("0.1 0.12 0.16 rg BT /F2 11 Tf 565 458 Td (Computed Values) Tj ET\n")
-    let ty: i64 = 438
-    for ln in rows {
-        if ty < 60 { break }
-        s.push_str("0.22 0.25 0.30 rg BT /F1 9 Tf 565 ${ty} Td (${pdf_escape(ln)}) Tj ET\n")
-        ty -= 16
-    }
-
-    s.to_str() ?? ""
 }

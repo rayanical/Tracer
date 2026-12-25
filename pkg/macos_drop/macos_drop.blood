@@ -1,0 +1,49 @@
+namespace macos_drop
+
+/// Native macOS drag-and-drop & Finder file-open C shim boundary.
+pub extern service DropNative {
+    priv fn install() -> i32 = "tracer_drop_install"
+    priv fn poll(mut out: [u8], mut out_len: u64) -> i32 = "tracer_drop_poll"
+    priv fn dragging_over() -> i32 = "tracer_drop_is_dragging_over"
+    priv fn shutdown() = "tracer_drop_shutdown"
+}
+
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    for _ in 0..n { v.push(0u8) }
+    move v
+}
+
+/// Install the macOS window drag-and-drop destination and Finder "Open With" hooks.
+/// Returns a non-blocking Unix pipe read fd suitable for `ui.app.Shell.fd(fd, ...)`,
+/// or `-1` if pipe creation failed. Lazily attaches to the main window if called early.
+pub fn install_drop_hook() -> i32 needs { DropNative } {
+    DropNative.install()
+}
+
+/// Drain the wake pipe and pop the next dropped (or Finder-opened) UTF-8 file path.
+pub fn poll_dropped_path() -> Option<str> needs { DropNative } {
+    let buf = alloc_zero_bytes(4096)
+    let out_len: u64 = 0
+    let rc = DropNative.poll(mut buf, mut out_len)
+    if rc == 0 || out_len == 0 {
+        return .None
+    }
+    let take = if out_len > buf.len() { buf.len() } else { out_len }
+    let slice = buf.slice(0, take)
+    let res = try std.text.from_utf8(slice)
+    match res {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+}
+
+/// Returns true while a file drag is hovering over the Tracer window.
+pub fn is_dragging_over() -> bool needs { DropNative } {
+    DropNative.dragging_over() != 0
+}
+
+/// Release notification observers, close the wake pipe, and clear pending drops.
+pub fn shutdown_drop_hook() needs { DropNative } {
+    DropNative.shutdown()
+}

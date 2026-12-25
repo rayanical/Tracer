@@ -1,7 +1,7 @@
-/// Tracer AI-native analytics engine (`namespace ai`).
-/// Integrates OpenAI Decisions API (`gpt-6-luna`, /v1/decisions) for fast constrained routing,
-/// schema role inference, and chart planning, plus Responses API (/v1/responses, gpt-6-luna/sol/astra,
-/// store: false) for complex reasoning, labels, explanations, and dashboard generation.
+/// Tracer Contextual Lens AI Controller (`namespace ai`).
+/// Provides a sub-millisecond offline natural-language lens parser (`plan_lens_local`),
+/// optional audited OpenAI BYOK routing via Decisions API (`gpt-6-luna`, `/v1/decisions`)
+/// and Responses API (`/v1/responses`, `store: false`), and concise local insight discovery.
 /// All external HTTPS traffic routes strictly through audited `net_curl.HttpClient`.
 Package {
     name: "ai"

@@ -1,0 +1,16 @@
+namespace macos_drop
+
+test "install_drop_hook creates non-blocking pipe, empty poll returns None, drag hover defaults false" {
+    provide { DropNative } {
+        let fd = install_drop_hook()
+        assert fd >= 0
+        assert !is_dragging_over()
+        assert poll_dropped_path() is .None
+        // Repeated install is idempotent and returns the same pipe fd
+        let fd2 = install_drop_hook()
+        assert fd2 == fd
+        shutdown_drop_hook()
+        assert !is_dragging_over()
+        assert poll_dropped_path() is .None
+    }
+}

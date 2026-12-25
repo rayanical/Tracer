@@ -9,8 +9,7 @@ layer MockDecisionsOk: net_curl.HttpClient {
 {
   "model": "gpt-6-luna",
   "answers": [
-    {"name":"intent","choice":"chart","confidence":0.97,"probabilities":[{"value": "chart", "probability": 0.97}, {"value": "dashboard", "probability": 0.03}]},
-    {"name":"objective","choice":"clear","confidence":0.96,"probabilities":[{"value": "clear", "probability": 0.96}, {"value": "needs_definition", "probability": 0.04}]},
+    {"name":"intent","choice":"update_view","confidence":0.97,"probabilities":[{"value": "update_view", "probability": 0.97}, {"value": "filter_data", "probability": 0.03}]},
     {"name":"x","choice":"continent","confidence":0.99,"probabilities":[{"value": "continent", "probability": 0.99}, {"value": "none", "probability": 0.01}]},
     {"name":"y","choice":"life_exp","confidence":0.98,"probabilities":[{"value": "life_exp", "probability": 0.98}, {"value": "rows", "probability": 0.02}]},
     {"name":"aggregation","choice":"mean","confidence":0.95,"probabilities":[{"value": "mean", "probability": 0.95}, {"value": "sum", "probability": 0.05}]},
@@ -20,19 +19,32 @@ layer MockDecisionsOk: net_curl.HttpClient {
 """,
             }
         }
-        net_curl.HttpResponse {
-            status: 200,
-            body: "{\"output_text\":\"Average life expectancy varies markedly across continents.\"}",
-        }
+        net_curl.HttpResponse { status: 500, body: "{}" }
     }
 }
 
-layer MockWrongModel: net_curl.HttpClient {
-    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
-        net_curl.HttpResponse {
-            status: 200,
-            body: "{\"model\":\"gpt-4-legacy\",\"results\":[]}",
+layer MockResponsesStoreFalse: net_curl.HttpClient {
+    fn send(req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        if req.url.ends_with("/v1/decisions") {
+            return net_curl.HttpResponse { status: 503, body: "{}" }
         }
+        if !req.body.contains("\"store\": false") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"store must be false\"}" }
+        }
+        if !req.body.contains("gpt-6-sol") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"expected responses_tier model\"}" }
+        }
+        if req.body.contains("Afghanistan") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"unexpected sample rows\"}" }
+        }
+        let answer = "{\"x\":\"year\",\"y\":\"gdp_percap\",\"aggregation\":\"mean\",\"chart\":\"line\",\"caption\":\"Average GDP per capita climbed steadily across recorded years.\"}"
+        net_curl.HttpResponse { status: 200, body: "{\"output_text\":${std.json.encode(answer)}}" }
+    }
+}
+
+layer MockOfflineError: net_curl.HttpClient {
+    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        fail net_curl.HttpError { message: "network unreachable" }
     }
 }
 
@@ -40,99 +52,296 @@ test "decisions validator enforces gpt-6-luna model and probability bounds" {
     let good = """
 {
   "model": "gpt-6-luna-2026-10-01",
-  "results": [
-    {"name":"col_0","choice":"metric","confidence":0.92,"probabilities":[{"value": "metric", "probability": 0.92}, {"value": "unknown", "probability": 0.08}]}
+  "answers": [
+    {"name":"intent","choice":"update_view","confidence":0.92,"probabilities":[{"value": "update_view", "probability": 0.92}, {"value": "reset_view", "probability": 0.08}]}
   ]
 }
 """
-    let parsed = parse_and_validate_decisions(good, ["col_0"])?
-    let .Some(ans) = parsed.lookup("col_0") else { assert false; return }
-    assert ans.choice == "metric"
+    let parsed = parse_and_validate_decisions(good, ["intent"])?
+    let .Some(ans) = parsed.lookup("intent") else { assert false; return }
+    assert ans.choice == "update_view"
     assert ans.confidence == 0.92
 
-    let bad_model = "{\"model\":\"gpt-5\",\"results\":[{\"name\":\"col_0\",\"choice\":\"metric\",\"confidence\":0.9}]}"
-    assert (try parse_and_validate_decisions(bad_model, ["col_0"])).is_err()
+    let bad_model = "{\"model\":\"gpt-5\",\"answers\":[{\"name\":\"intent\",\"choice\":\"update_view\",\"confidence\":0.9}]}"
+    assert (try parse_and_validate_decisions(bad_model, ["intent"])).is_err()
 
-    let bad_prob = "{\"model\":\"gpt-6-luna\",\"results\":[{\"name\":\"col_0\",\"choice\":\"metric\",\"confidence\":1.5}]}"
-    assert (try parse_and_validate_decisions(bad_prob, ["col_0"])).is_err()
+    let bad_prob = "{\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"intent\",\"choice\":\"update_view\",\"confidence\":1.5}]}"
+    assert (try parse_and_validate_decisions(bad_prob, ["intent"])).is_err()
 }
 
-test "plan_question uses Decisions API cleanly and validates against real gapminder schema" {
+test "plan_lens_local handles aliases, chart switches, aggregations, filters, comparisons, and context" {
+    provide { duckdb.Native, std.sys.Host } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+
+        // 1. Alias resolution: "average life expectancy by continent"
+        let p1 = plan_lens_local(meta.clone(), "average life expectancy by continent", .None, [])
+        assert p1.backend == "local"
+        assert p1.intent == .UpdateView
+        let .Some(q1) = p1.query else { assert false; return }
+        assert q1.x_axis_key == "continent"
+        assert q1.y_axis_keys.len() == 1 && q1.y_axis_keys[0] == "life_exp"
+        assert q1.aggregation == .Mean
+
+        // 2. Follow-up preserves metric & aggregation + active filters when breaking down by year
+        let f_no_eu = engine.FilterSpec { column: "continent", op: .Neq, value: "Europe" }
+        let p2 = plan_lens_local(meta.clone(), "break that down by year", .Some(q1.clone()), [f_no_eu.clone()])
+        let .Some(q2) = p2.query else { assert false; return }
+        assert q2.x_axis_key == "year"
+        assert q2.y_axis_keys[0] == "life_exp"
+        assert q2.aggregation == .Mean
+        assert q2.filters.len() == 1 && q2.filters[0].value == "Europe"
+
+        // 3. Chart switch
+        let p_line = plan_lens_local(meta.clone(), "line chart", .Some(q2.clone()), [])
+        assert p_line.intent == .ShowChart
+        assert p_line.command is .SetChartType(.Line)
+
+        let p_donut = plan_lens_local(meta.clone(), "donut", .Some(q1.clone()), [])
+        assert p_donut.command is .SetChartType(.Pie)
+
+        // 4. Limit and sort commands
+        let p_top = plan_lens_local(meta.clone(), "top 5", .Some(q1.clone()), [])
+        assert p_top.command is .SetLimit(5u64)
+
+        let p_sort = plan_lens_local(meta.clone(), "sort by name", .Some(q1.clone()), [])
+        assert p_sort.command is .SetSort { by: .Label, desc: false }
+
+        // 5. Exclude / only / expression filters / compare
+        let p_exc = plan_lens_local(meta.clone(), "exclude Europe", .Some(q1.clone()), [])
+        assert p_exc.intent == .FilterData
+        assert p_exc.command is .AddFilter(fs) && fs.op == .Neq && fs.value == "Europe"
+
+        let p_only = plan_lens_local(meta.clone(), "only Asia", .Some(q1.clone()), [])
+        assert p_only.command is .AddFilter(fs2) && fs2.op == .Eq && fs2.value == "Asia"
+
+        let p_where = plan_lens_local(meta.clone(), "filter year >= 1990", .Some(q1.clone()), [])
+        assert p_where.command is .AddFilter(fs3) && fs3.column == "year" && fs3.op == .Gte && fs3.value == "1990"
+
+        let p_country = plan_lens_local(meta.clone(), "where country = Japan", .Some(q1.clone()), [])
+        assert p_country.command is .AddFilter(fs4) && fs4.column == "country" && fs4.op == .Eq && fs4.value == "Japan"
+
+        let p_cmp = plan_lens_local(meta.clone(), "compare Europe and Asia", .Some(q1.clone()), [])
+        assert p_cmp.intent == .CompareGroups
+        let .Some(q_cmp) = p_cmp.query else { assert false; return }
+        assert q_cmp.filters.len() == 1 && q_cmp.filters[0].op == .InValues
+        let cmp_res = ws.aggregate(q_cmp)?
+        assert cmp_res.points.len() == 2
+
+        // 6. Clear filters / View toggles / Reset
+        let p_clr = plan_lens_local(meta.clone(), "clear filters", .Some(q2.clone()), [f_no_eu])
+        assert p_clr.command is .ClearFilters
+
+        let p_tbl = plan_lens_local(meta.clone(), "show table", .Some(q1.clone()), [])
+        assert p_tbl.intent == .ShowTable && p_tbl.command is .SwitchViewMode(true)
+
+        let p_cht = plan_lens_local(meta.clone(), "back to chart", .Some(q1.clone()), [])
+        assert p_cht.intent == .ShowChart && p_cht.command is .SwitchViewMode(false)
+
+        let p_rst = plan_lens_local(meta.clone(), "reset", .Some(q1), [])
+        assert p_rst.intent == .ResetView && p_rst.command is .ResetAll
+    }
+}
+
+layer MockGeminiDecisionsOk: net_curl.HttpClient {
+    fn send(req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        if !req.url.ends_with("/v1beta/decisions") {
+            return net_curl.HttpResponse { status: 404, body: "{}" }
+        }
+        let has_key = false
+        for h in req.headers {
+            if h == "x-goog-api-key: gm-test-only" { has_key = true }
+        }
+        if !has_key {
+            return net_curl.HttpResponse { status: 401, body: "{\"error\":\"missing x-goog-api-key\"}" }
+        }
+        if !req.body.contains("\"model\": \"gemini-decision-2\"") || !req.body.contains("\"criteria\"") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"bad gemini payload\"}" }
+        }
+        let body = """
+{
+  "answers": {
+    "intent": { "type": "choice", "choice": "update_view", "probabilities": { "update_view": 0.96, "filter_data": 0.04 }, "confidence": 0.96 },
+    "chart_type": { "type": "choice", "choice": "bar", "probabilities": { "bar": 0.94, "line": 0.06 }, "confidence": 0.94 },
+    "aggregation": { "type": "choice", "choice": "mean", "probabilities": { "mean": 0.95, "sum": 0.05 }, "confidence": 0.95 },
+    "x_axis": { "type": "choice", "choice": "continent", "probabilities": { "continent": 0.99, "none": 0.01 }, "confidence": 0.99 },
+    "y_axis": { "type": "choice", "choice": "life_exp", "probabilities": { "life_exp": 0.98, "rows": 0.02 }, "confidence": 0.98 },
+    "compare_by": { "type": "choice", "choice": "none", "probabilities": { "none": 0.97, "continent": 0.03 }, "confidence": 0.97 }
+  },
+  "usageMetadata": { "inputTokenCount": 142, "outputTokenCount": 0 }
+}
+"""
+        net_curl.HttpResponse { status: 200, body }
+    }
+}
+
+layer MockGeminiCompare: net_curl.HttpClient {
+    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        let body = """
+{
+  "answers": {
+    "intent": { "type": "choice", "choice": "compare_groups", "probabilities": { "compare_groups": 0.93 }, "confidence": 0.93 },
+    "chart_type": { "type": "choice", "choice": "area", "probabilities": { "area": 0.91 }, "confidence": 0.91 },
+    "aggregation": { "type": "choice", "choice": "mean", "probabilities": { "mean": 0.94 }, "confidence": 0.94 },
+    "x_axis": { "type": "choice", "choice": "year", "probabilities": { "year": 0.98 }, "confidence": 0.98 },
+    "y_axis": { "type": "choice", "choice": "life_exp", "probabilities": { "life_exp": 0.97 }, "confidence": 0.97 },
+    "compare_by": { "type": "choice", "choice": "continent", "probabilities": { "continent": 0.96 }, "confidence": 0.96 }
+  },
+  "usageMetadata": { "inputTokenCount": 156, "outputTokenCount": 0 }
+}
+"""
+        net_curl.HttpResponse { status: 200, body }
+    }
+}
+
+layer MockGeminiFilter: net_curl.HttpClient {
+    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        let body = """
+{
+  "answers": {
+    "intent": { "type": "choice", "choice": "filter_data", "probabilities": { "filter_data": 0.95 }, "confidence": 0.95 },
+    "chart_type": { "type": "choice", "choice": "bar", "probabilities": { "bar": 0.9 }, "confidence": 0.9 },
+    "aggregation": { "type": "choice", "choice": "mean", "probabilities": { "mean": 0.9 }, "confidence": 0.9 },
+    "x_axis": { "type": "choice", "choice": "continent", "probabilities": { "continent": 0.9 }, "confidence": 0.9 },
+    "y_axis": { "type": "choice", "choice": "life_exp", "probabilities": { "life_exp": 0.9 }, "confidence": 0.9 },
+    "compare_by": { "type": "choice", "choice": "none", "probabilities": { "none": 0.9 }, "confidence": 0.9 }
+  },
+  "usageMetadata": { "inputTokenCount": 130, "outputTokenCount": 0 }
+}
+"""
+        net_curl.HttpResponse { status: 200, body }
+    }
+}
+
+layer MockGeminiQuota402: net_curl.HttpClient {
+    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        net_curl.HttpResponse { status: 402, body: "{\"error\":\"insufficient_credits\"}" }
+    }
+}
+
+test "plan_lens_online routes through mocked OpenAI Decisions API and discovers top 3 insights" {
     provide { duckdb.Native, std.sys.Host, MockDecisionsOk } {
         let ws = engine.Workspace.open("", "", 2)?
         defer ws.close()
         let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
-        let cfg = AiConfig { enabled: true, api_key: "sk-test-only" }
-        let body = build_query_decisions_payload(meta, "question", false)
+        let cfg = AiConfig { provider: .OpenAI, enabled: true, api_key: "sk-test-only" }
+
+        let body = build_lens_decisions_payload(meta, "average life expectancy by continent", .None, false)
         let payload = std.json.Cursor.new(std.bytes.of_str(body))
         let questions = payload.field("questions")?
         let .Some(first) = questions.next_elem()? else { assert false; return }
         assert first.field("instructions")?.as_str()?.len() > 0
-        let choices = first.field("choices")?
-        let .Some(option) = choices.next_elem()? else { assert false; return }
-        assert option.field("value")?.as_str()? == "chart"
-        let planned = plan_question(cfg, meta.clone(), "Average life expectancy by continent", [], [])
-        assert planned.kind == "chart"
+
+        let planned = plan_lens_online(cfg, meta.clone(), "average life expectancy by continent", .None, [])
         assert planned.backend == "decisions"
+        assert planned.audit is .Some(a) && a.endpoint == "/v1/decisions" && a.model == "gpt-6-luna"
         let .Some(q) = planned.query else { assert false; return }
         assert q.x_axis_key == "continent"
-        assert q.y_axis_keys.len() == 1 && q.y_axis_keys[0] == "life_exp"
+        assert q.y_axis_keys[0] == "life_exp"
         assert q.aggregation == .Mean
 
-        // Execute the planned query deterministically in DuckDB
         let res = ws.aggregate(q)?
         assert res.points.len() == 5
 
-        // Verify local insight discovery computes real correlation without hallucination
-        let insights = discover_local_insights(mut ws, meta.id.clone())
-        assert insights.len() >= 1
-
-        // Verify dashboard generator builds multi-widget dashboard
-        let dash = generate_dashboard_queries(meta)
-        assert dash.len() >= 3
+        let insights = discover_insights(mut ws, meta)
+        assert insights.len() >= 1 && insights.len() <= 3
+        assert !insights[0].title.is_empty() && !insights[0].detail.is_empty()
     }
 }
 
-test "offline planner works with zero API key and routes statistical experiments" {
-    provide { duckdb.Native, std.sys.Host, MockWrongModel } {
+test "plan_lens_online falls through to Responses API with store:false and respects model tier" {
+    provide { duckdb.Native, std.sys.Host, MockResponsesStoreFalse } {
         let ws = engine.Workspace.open("", "", 2)?
         defer ws.close()
         let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
-        let off = AiConfig { enabled: false, api_key: "" }
-        let p1 = plan_question(off, meta.clone(), "average life_exp by continent", [], [])
-        assert p1.kind == "chart"
-        assert p1.backend == "local"
+        let cfg = AiConfig { provider: .OpenAI, enabled: true, api_key: "sk-test-only", responses_tier: .Sol }
 
-        let p2 = plan_question(off, meta, "Run linear regression predicting life_exp from gdp_percap", [], [])
-        assert p2.kind == "experiment"
-        assert p2.intent == .StatisticalExperiment
+        let planned = plan_lens_online(cfg, meta, "gdp over time", .None, [])
+        assert planned.backend == "responses"
+        assert planned.audit is .Some(a) && a.endpoint == "/v1/responses" && a.model == "gpt-6-sol"
+        assert planned.caption == "Average GDP per capita climbed steadily across recorded years."
+        let .Some(q) = planned.query else { assert false; return }
+        assert q.x_axis_key == "year" && q.y_axis_keys[0] == "gdp_percap" && q.chart_type == .Line
     }
 }
 
-layer MockContextPlanner: net_curl.HttpClient {
-    fn send(req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
-        if !req.body.contains("prior question") || req.body.contains("Afghanistan") {
-            return net_curl.HttpResponse { status: 400, body: "{}" }
-        }
-        if req.url.ends_with("/decisions") {
-            return net_curl.HttpResponse { status: 503, body: "{}" }
-        }
-        let answer = "{\"x\":\"continent\",\"y\":\"life_exp\",\"aggregation\":\"mean\",\"chart\":\"bar\"}"
-        net_curl.HttpResponse { status: 200, body: "{\"output_text\":${std.json.encode(answer)}}" }
-    }
-}
-
-test "Responses fallback uses online history and validates a structured plan without sending sample rows" {
-    provide { duckdb.Native, std.sys.Host, MockContextPlanner } {
+test "plan_lens_online gracefully falls back to local parser on HTTP failure" {
+    provide { duckdb.Native, std.sys.Host, MockOfflineError } {
         let ws = engine.Workspace.open("", "", 2)?
         defer ws.close()
         let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
-        let cfg = AiConfig { enabled: true, api_key: "test-only" }
-        let plan = plan_in_context(cfg, meta, "compare them", [], [ConversationTurn { role: "user", text: "prior question" }], .None)
-        assert plan.backend == "responses"
-        let .Some(q) = plan.query else { assert false; return }
-        assert q.y_axis_keys[0] == "life_exp" && q.aggregation == .Mean
-        let chart = ws.aggregate(q)?
-        assert chart.points.len() == 5
+        let cfg = AiConfig { provider: .OpenAI, enabled: true, api_key: "sk-test-only" }
+
+        let planned = plan_lens_online(cfg, meta, "average population by continent", .None, [])
+        assert planned.backend == "local"
+        let .Some(q) = planned.query else { assert false; return }
+        assert q.x_axis_key == "continent" && q.y_axis_keys[0] == "pop" && q.aggregation == .Mean
     }
+}
+
+test "Gemini Decisions 2 payload, parser, compare_by routing, filter merge, and 402 fallback" {
+    provide { duckdb.Native, std.sys.Host, MockGeminiDecisionsOk } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let payload = build_gemini_decisions_payload(meta.clone(), "average life expectancy by continent", .None, false)
+        assert payload.contains("\"model\": \"gemini-decision-2\"")
+        assert payload.contains("\"input\":")
+        assert payload.contains("\"questions\":")
+        assert payload.contains("\"criteria\":")
+        assert payload.contains("\"compare_by\":")
+
+        let cfg = AiConfig { provider: .Gemini, enabled: true, gemini_api_key: "gm-test-only" }
+        let planned = plan_lens_online(cfg, meta.clone(), "average life expectancy by continent", .None, [])
+        assert planned.backend == "gemini-decision-2"
+        assert planned.audit is .Some(a) && a.endpoint == "/v1beta/decisions" && a.model == "gemini-decision-2" && a.status == 200u64
+        let .Some(q) = planned.query else { assert false; return }
+        assert q.x_axis_key == "continent" && q.y_axis_keys[0] == "life_exp" && q.aggregation == .Mean && q.chart_type == .Bar
+        let res = ws.aggregate(q)?
+        assert res.points.len() == 5
+    }
+
+    provide { duckdb.Native, std.sys.Host, MockGeminiCompare } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { provider: .Gemini, enabled: true, gemini_api_key: "gm-test-only" }
+        let planned = plan_lens_online(cfg, meta, "life expectancy trends by continent", .None, [])
+        assert planned.backend == "gemini-decision-2"
+        let .Some(q) = planned.query else { assert false; return }
+        assert q.x_axis_key == "year" && q.compare_by == "continent" && q.chart_type == .Area
+        let res = ws.aggregate(q)?
+        assert res.series_labels.len() == 5
+    }
+
+    provide { duckdb.Native, std.sys.Host, MockGeminiFilter } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { provider: .Gemini, enabled: true, gemini_api_key: "gm-test-only" }
+        let planned = plan_lens_online(cfg, meta, "exclude Europe", .None, [])
+        assert planned.backend == "gemini-decision-2"
+        assert planned.intent == .FilterData
+        assert planned.command is .AddFilter(fs) && fs.op == .Neq && fs.value == "Europe"
+    }
+
+    provide { duckdb.Native, std.sys.Host, MockGeminiQuota402 } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { provider: .Gemini, enabled: true, gemini_api_key: "gm-test-only" }
+        let planned = plan_lens_online(cfg, meta, "average population by continent", .None, [])
+        assert planned.backend == "local"
+        assert planned.caption.contains("Gemini credits/quota needed")
+        assert planned.audit is .Some(a) && a.status == 402u64
+        let .Some(q) = planned.query else { assert false; return }
+        assert q.x_axis_key == "continent" && q.y_axis_keys[0] == "pop"
+    }
+
+    // Strict validator rejects missing questions or out-of-range probabilities
+    let bad_missing = "{\"answers\":{\"intent\":{\"choice\":\"update_view\",\"confidence\":0.9}}}"
+    assert (try parse_and_validate_gemini_decisions(bad_missing, ["intent", "x_axis"])).is_err()
+    let bad_prob = "{\"answers\":{\"intent\":{\"choice\":\"update_view\",\"probabilities\":{\"update_view\":1.2},\"confidence\":0.9}}}"
+    assert (try parse_and_validate_gemini_decisions(bad_prob, ["intent"])).is_err()
 }

@@ -1,0 +1,26 @@
+/// Native macOS drag-and-drop & Finder "Open With" shim (`namespace macos_drop`).
+/// Attaches an AppKit `NSDraggingDestination` handler and `NSApplicationDelegate`
+/// file-open hooks over the Objective-C runtime with a non-blocking Unix self-pipe
+/// so Blood UI's `Shell.fd` wakes immediately on file drops and drag-hover transitions.
+Package {
+    name: "macos_drop"
+    src: "."
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "tracer_drop_*",
+        ]
+        common: Link {
+            c_sources: ["drop_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link {
+            frameworks: ["Cocoa"]
+        }
+    }
+    batches: [
+        Batch { name: "macos_drop", include: ["pkg/macos_drop/*.blood"], exclude: ["pkg/macos_drop/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/macos_drop/*_tests.blood"] }
+    ]
+}

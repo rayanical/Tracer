@@ -36,8 +36,8 @@ pub struct OpenConfig {
     pub spill_dir: str = ""
 }
 
-/// Native DuckDB C shim FFI boundary.
-pub extern service Native {
+/// Native DuckDB C shim FFI boundary (thread-safe: zero mutable global state; each Database handle is single-owner).
+pub shareable extern service Native {
     priv fn open(
         path: [u8],
         mem_limit: [u8],

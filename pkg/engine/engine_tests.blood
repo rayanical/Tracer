@@ -59,7 +59,7 @@ test "pure-Blood XLSX reader parses sharedStrings and worksheet cells via pkg/zi
     assert text.contains("South,249.5")
 }
 
-test "gapminder CSV matches exact Analytico aggregation checksum and overall chart" {
+test "gapminder CSV matches exact Analytico aggregation checksum, overall chart, and multi-series compare_by" {
     provide { duckdb.Native, std.sys.Host } {
         let ws = Workspace.open("", "", 4)?
         defer ws.close()
@@ -91,10 +91,62 @@ test "gapminder CSV matches exact Analytico aggregation checksum and overall cha
         assert ov.count_rows
         assert ov.points.len() == 1
         assert ov.points[0].values[0] == 1704.0
+
+        // Multi-series comparison: mean life_exp over year, compared by continent
+        let ms = ws.aggregate(AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "year",
+            y_axis_keys: ["life_exp"],
+            aggregation: .Mean,
+            chart_type: .Line,
+            sort_by: .Label,
+            compare_by: "continent",
+            limit: 20,
+        })?
+        assert ms.series_labels.len() == 5
+        assert ms.points.len() == 12
+        assert ms.points[0].label == "1952"
+        assert ms.points[11].label == "2007"
+        assert ms.points[0].values.len() == 5
+        // Every continent's 1952 value should be positive
+        for v in ms.points[0].values {
+            assert v > 30.0 && v < 80.0
+        }
     }
 }
 
-test "multi-dataset join, union, reversible transforms, leading-zero preservation, and exact Others tail" {
+test "build_instant_overview selects lead chart, computes QuickStats, headline insight, and follow-ups" {
+    provide { duckdb.Native, std.sys.Host } {
+        let ws = Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", ImportSettings {})?
+        let ov = ws.build_instant_overview(meta.id.clone())?
+
+        // Gapminder has temporal `year` + metrics -> Line chart over year
+        assert ov.query.chart_type == .Line
+        assert ov.query.x_axis_key == "year"
+        assert ov.query.y_axis_keys.len() == 1
+        assert ov.stats.len() >= 3
+        assert ov.stats[0].label == "Rows"
+        assert ov.stats[0].value == 1704.0
+        assert !ov.headline_insight.is_empty()
+        assert ov.follow_ups.len() == 3
+
+        // Categorical-only + metric dataset -> sorted Bar chart top 12
+        let tmp = std.r#test.TempDir.with_prefix("tracer-ov-")?
+        defer { let _ = try tmp.close() }
+        let p_cat = "${tmp.path()}/sales.csv"
+        std.sys.write_text(p_cat, "region,revenue\nNorth,100\nSouth,450\nEast,200\nWest,300\n")?
+        let m2 = ws.import_file(p_cat, ImportSettings {})?
+        let ov2 = ws.build_instant_overview(m2.id.clone())?
+        assert ov2.query.chart_type == .Bar
+        assert ov2.query.x_axis_key == "region"
+        assert ov2.query.limit == 12
+        assert ov2.headline_insight.contains("South")
+    }
+}
+
+test "leading-zero preservation, exact Others tail, filtered/sorted row fetch, drilldown, and remove_dataset" {
     provide { duckdb.Native, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("tracer-eng-")?
         defer { let _ = try tmp.close() }
@@ -110,26 +162,12 @@ test "multi-dataset join, union, reversible transforms, leading-zero preservatio
         let m2 = ws.import_file(p2, ImportSettings {})?
         assert m1.row_count == 5
         assert m1.health.duplicate_rows == 1
-        // Leading zeros preserved as VARCHAR text
         assert m1.columns[0].duck_type == "VARCHAR"
-        // Currency and percentage parsed accurately
         assert m1.columns[2].duck_type == "DOUBLE"
         assert m1.columns[3].duck_type == "DOUBLE"
+        assert m2.row_count == 2
 
-        // Top-2 with Others tail computes true source-row mean (not average of averages!)
-        let agg = ws.aggregate(AggregateQuery {
-            dataset_id: m1.id.clone(),
-            x_axis_key: "region",
-            y_axis_keys: ["price"],
-            aggregation: .Mean,
-            limit: 2,
-            group_others: true,
-        })?
-        assert agg.points.len() == 2
-        assert agg.points[0].label == "West"
-        assert agg.points[0].values[0] == 90.0
-        assert agg.points[1].is_others
-        // Source rows in Others: 10, 30, 50, 50 -> true mean = 140 / 4 = 35.0 (NOT (20+50)/2 = 35 happens to match here; check sum!)
+        // Top-2 with Others tail computes true source-row sum
         let agg_sum = ws.aggregate(AggregateQuery {
             dataset_id: m1.id.clone(),
             x_axis_key: "region",
@@ -138,58 +176,41 @@ test "multi-dataset join, union, reversible transforms, leading-zero preservatio
             limit: 2,
             group_others: true,
         })?
-        // South = 100 is #1, so Others = North (10+30) + West (90) = 130.0
         assert agg_sum.points[0].label == "South"
         assert agg_sum.points[0].values[0] == 100.0
         assert agg_sum.points[1].is_others
         assert agg_sum.points[1].values[0] == 130.0
 
-        // Reversible cleaning: drop duplicates -> 4 rows, calculated column -> undo -> back to 5 rows!
-        let m_dedup = ws.apply_transform(m1.id.clone(), TransformOp { kind: "drop_duplicates", label: "Drop duplicates" })?
-        assert m_dedup.row_count == 4
-        let m_calc = ws.apply_transform(m1.id.clone(), TransformOp { kind: "calc_col", column: "net_price", arg1: "price * (1.0 - margin)", label: "Net price" })?
-        assert m_calc.columns.len() == 5
-        let m_u1 = ws.undo_transform(m1.id.clone())?
-        assert m_u1.columns.len() == 4
-        let m_u2 = ws.undo_transform(m1.id.clone())?
-        assert m_u2.row_count == 5
+        // Unfiltered windowed row fetch
+        let page0 = ws.fetch_rows(m1.id.clone(), 0, 2)?
+        assert page0.total_rows == 5
+        assert page0.rows.len() == 2
 
-        // Multi-dataset JOIN
-        let joined = ws.join_datasets(m1.id.clone(), m2.id.clone(), "region", "region", .Inner, "orders_with_mgr")?
-        assert joined.row_count == 4
+        // Filtered & sorted row fetch (SQL-injection-safe)
+        let inj = ws.fetch_rows_filtered(m1.id.clone(), [FilterSpec { column: "region", op: .Eq, value: "North' OR '1'='1" }], "", false, 0, 10)?
+        assert inj.total_rows == 0
 
-        // Virtualized paging & SQL-injection-safe filtering
-        let page = ws.fetch_page(m1.id.clone(), 0, 10, [FilterSpec { column: "region", op: .Eq, value: "North' OR '1'='1" }], "", false)?
-        assert page.total_rows == 0
-    }
-}
+        let sorted = ws.fetch_rows_filtered(m1.id.clone(), [FilterSpec { column: "price", op: .Gte, value: "30" }], "price", true, 0, 10)?
+        assert sorted.total_rows == 4
+        assert sorted.rows[0][1] == "West"
 
-test "persistent local workspace saves and reloads datasets, history, dashboards, notebooks via bsqlite" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        init_workspace_schema()?
-        save_dataset_record(StoredDataset {
-            id: "ds_1",
-            name: "gapminder.csv",
-            source_path: "/data/gapminder.csv",
-            format: "csv",
-            settings_json: "{}",
-            transforms_json: "[]",
-            updated_at: 100,
-        })?
-        let recs = list_dataset_records()?
-        assert recs.len() == 1
-        assert recs[0].name == "gapminder.csv"
+        // Drilldown rows
+        let dd = ws.drilldown_rows(m1.id.clone(), "region", "North", [], 0, 10)?
+        assert dd.total_rows == 2
 
-        append_history("ds_1", "Life Expectancy", "avg life exp by continent", "{}", 101)?
-        let hist = list_history("ds_1", 10)?
-        assert hist.len() == 1
-        assert hist[0].title == "Life Expectancy"
-
-        save_dashboard(StoredDashboard { id: "main", name: "Executive Overview", layout_json: "[]", updated_at: 102 })?
-        assert list_dashboards()?.len() == 1
-
-        save_notebook(StoredNotebook { id: "nb_1", title: "GDP Regression", dataset_id: "ds_1", cells_json: "[]", updated_at: 103 })?
-        assert list_notebooks()?.len() == 1
+        // Dataset removal frees DuckDB tables cleanly
+        let tbl_name = m1.active_table.clone()
+        assert ws.remove_dataset(m1.id.clone())
+        assert ws.find_dataset_idx(m1.id.clone()) is .None
+        assert !ws.remove_dataset(m1.id.clone())
+        let gone = try ws.db.query("SELECT * FROM ${duckdb.quote_ident(tbl_name)}")
+        match move gone {
+            .Err(_) => {}
+            .Ok(r) => {
+                r.close()
+                assert false
+            }
+        }
     }
 }
 
@@ -203,10 +224,9 @@ test "regression parity: mixed currency rejected, all filter operators, Parquet 
         let ws = Workspace.open("", "", 2)?
         defer ws.close()
         let m = ws.import_file(p_csv, ImportSettings {})?
-        // Uniform USD column parsed as DOUBLE; mixed EUR/USD column kept safely as VARCHAR
         assert m.columns[2].duck_type == "DOUBLE"
         assert m.columns[3].duck_type == "VARCHAR"
-        // Identifier column (`order_id`) blocked from SUM aggregation
+
         let bad_agg = try ws.aggregate(AggregateQuery {
             dataset_id: m.id.clone(),
             x_axis_key: "city",
@@ -215,55 +235,58 @@ test "regression parity: mixed currency rejected, all filter operators, Parquet 
         })
         assert bad_agg.is_err()
 
-        // Filter operators: Gt, Contains, Range, InValues + include_null
-        let f_gt = ws.fetch_page(m.id.clone(), 0, 10, [FilterSpec { column: "price", op: .Gt, value: "15" }], "", false)?
+        let f_gt = ws.fetch_rows_filtered(m.id.clone(), [FilterSpec { column: "price", op: .Gt, value: "15" }], "", false, 0, 10)?
         assert f_gt.total_rows == 2
-        let f_cont = ws.fetch_page(m.id.clone(), 0, 10, [FilterSpec { column: "city", op: .Contains, value: "ar" }], "", false)?
+        let f_cont = ws.fetch_rows_filtered(m.id.clone(), [FilterSpec { column: "city", op: .Contains, value: "ar" }], "", false, 0, 10)?
         assert f_cont.total_rows == 1
-        let f_in = ws.fetch_page(m.id.clone(), 0, 10, [FilterSpec { column: "note", op: .InValues, values: ["alpha"], include_null: true }], "", false)?
+        let f_in = ws.fetch_rows_filtered(m.id.clone(), [FilterSpec { column: "note", op: .InValues, values: ["alpha"], include_null: true }], "", false, 0, 10)?
         assert f_in.total_rows == 2
 
-        // Native Parquet export + re-import round-trip
         let p_pq = "${tmp.path()}/roundtrip.parquet"
         ws.db.exec("COPY ${duckdb.quote_ident(m.active_table)} TO ${duckdb.quote_literal(p_pq)} (FORMAT PARQUET)") catch { _ => assert false }
         let m_pq = ws.import_file(p_pq, ImportSettings {})?
         assert m_pq.row_count == 3
         assert m_pq.format == .Parquet
 
-        // Calculated column expression allowlist blocks DuckDB file/env functions & injection
-        let bad_read = try ws.apply_transform(m.id.clone(), TransformOp { kind: "calc_col", column: "x", arg1: "read_text('/etc/passwd')", label: "bad" })
-        assert bad_read.is_err()
-        let bad_env = try ws.apply_transform(m.id.clone(), TransformOp { kind: "calc_col", column: "x", arg1: "getenv('HOME')", label: "bad" })
-        assert bad_env.is_err()
-        let bad_ddl = try ws.apply_transform(m.id.clone(), TransformOp { kind: "calc_col", column: "x", arg1: "1;\tDROP\tTABLE foo", label: "bad" })
-        assert bad_ddl.is_err()
-        let good_calc = ws.apply_transform(m.id.clone(), TransformOp { kind: "calc_col", column: "doubled", arg1: "round(price * 2.0, 2)", label: "Doubled" })?
-        assert good_calc.columns.len() == 6
-
-        // CSV export respects max_rows > 5000 without silently dropping to 100
         let csv_bytes = ws.export_csv_bytes(m.id.clone(), [], 10_000)?
         let csv_txt = std.text.from_utf8(csv_bytes)?
         assert csv_txt.contains("Paris") && csv_txt.contains("Nice")
+
+        // File export respects filters and refuses source overwrite
+        let p_out = "${tmp.path()}/filtered.csv"
+        assert (try ws.export_csv(m.id.clone(), [], m.source_path.clone())).is_err()
+        ws.export_csv(m.id.clone(), [FilterSpec { column: "city", op: .Eq, value: "Paris" }], p_out)?
+        let m_out = ws.import_file(p_out, ImportSettings {})?
+        assert m_out.row_count == 1
     }
 }
 
-test "Native CSV export round trips over 5000 rows, respects filters and refuses source overwrite" {
-    provide { std.sys.Host, duckdb.Native } {
+test "TSV and XLSX import_file round-trip cleanly" {
+    provide { duckdb.Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tracer-fmt-")?
+        defer { let _ = try tmp.close() }
+
+        let p_tsv = "${tmp.path()}/items.tsv"
+        std.sys.write_text(p_tsv, "item\tqty\nApple\t10\nPear\t25\n")?
+
         let ws = Workspace.open("", "", 2)?
         defer ws.close()
-        let a = ws.import_file("assets/datasets/gapminder.csv", ImportSettings {})?
-        let b = ws.union_datasets(a.id.clone(), a.id.clone(), "double")?
-        let c = ws.union_datasets(a.id.clone(), b.id.clone(), "triple")?
-        let path = "/tmp/tracer-export-${std.sys.Clock.now()}.csv"
-        defer { let _ = try std.sys.Fs.remove(path) }
-        assert (try ws.write_csv(c.id.clone(), [], a.source_path.clone())).is_err()
-        ws.write_csv(c.id.clone(), [], path)?
-        let all = ws.import_file(path, ImportSettings {})?
-        assert all.row_count == 5112 && all.columns.len() == 6
-        let filtered = "/tmp/tracer-filter-${std.sys.Clock.now()}.csv"
-        defer { let _ = try std.sys.Fs.remove(filtered) }
-        ws.write_csv(c.id.clone(), [FilterSpec { column: "continent", op: .Eq, value: "Europe" }], filtered)?
-        let europe = ws.import_file(filtered, ImportSettings {})?
-        assert europe.row_count == 1080
+        let m_tsv = ws.import_file(p_tsv, ImportSettings {})?
+        assert m_tsv.format == .Tsv
+        assert m_tsv.row_count == 2
+        assert m_tsv.columns.len() == 2
+
+        // Build minimal XLSX on disk
+        let arch = zip.Archive.new()
+        let ss = "<sst><si><t>team</t></si><si><t>score</t></si><si><t>Red</t></si><si><t>Blue</t></si></sst>"
+        let sheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"B2\"><v>42</v></c></row><row r=\"3\"><c r=\"A3\" t=\"s\"><v>3</v></c><c r=\"B3\"><v>58</v></c></row></sheetData></worksheet>"
+        arch.put("xl/sharedStrings.xml", std.bytes.of_str(ss), .Deflated) catch { _ => assert false }
+        arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet), .Deflated) catch { _ => assert false }
+        let p_xlsx = "${tmp.path()}/scores.xlsx"
+        std.sys.Fs.write(p_xlsx, zip.Archive.to_bytes(arch))?
+        let m_xlsx = ws.import_file(p_xlsx, ImportSettings {})?
+        assert m_xlsx.format == .Xlsx
+        assert m_xlsx.row_count == 2
+        assert m_xlsx.columns[1].duck_type == "BIGINT"
     }
 }

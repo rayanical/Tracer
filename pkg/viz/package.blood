@@ -1,5 +1,5 @@
-/// Tracer GPU-ready visualization geometry, crimson dark/light theming,
-/// drag-and-drop dashboard layout engine, and native SVG/PNG/PDF exporters (`namespace viz`).
+/// Tracer Obsidian Optics visualization geometry, dark/light optical theme,
+/// nice tick scaling, anchor hit-testing, and native SVG/PNG/CSV exporters (`namespace viz`).
 Package {
     name: "viz"
     src: "."

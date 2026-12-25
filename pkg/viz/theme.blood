@@ -23,23 +23,25 @@ priv fn hex2(v: u8) -> str {
     out.to_str() ?? "00"
 }
 
-/// Tracer Crimson Theme inspired by Anomaly's Blood (`#dc1f3a`, OKLCH dark obsidian & crisp light).
+/// Obsidian Optics design system palette (Apple Preview + Linear + Raycast with optical crimson craft).
 @derive(Copy)
 pub struct Palette {
     pub is_dark: bool
-    pub bg_sunken: Rgba
-    pub bg_base: Rgba
-    pub bg_surface: Rgba
-    pub bg_elevated: Rgba
-    pub bg_selected: Rgba
-    pub border: Rgba
-    pub border_accent: Rgba
+    pub bg_sunken: Rgba        // Sidebar / rail
+    pub bg_base: Rgba          // Main canvas
+    pub bg_surface: Rgba       // Elevated surface / card
+    pub bg_elevated: Rgba      // Popover / floating tooltip
+    pub bg_selected: Rgba      // Active row / chip
+    pub border: Rgba           // Hairline divider
+    pub border_accent: Rgba    // Focused crimson hairline
     pub text_primary: Rgba
     pub text_muted: Rgba
     pub text_faint: Rgba
-    pub accent: Rgba            // Signature Blood crimson (#dc1f3a / #c52b30)
-    pub accent_bright: Rgba     // Highlighted pulse (#ff3b57)
-    pub accent_soft: Rgba       // Subtle crimson tint
+    pub accent: Rgba           // Signature Blood Crimson / Vermilion
+    pub accent_bright: Rgba    // Bright crimson highlight
+    pub accent_warm: Rgba      // Warm prism amber edge
+    pub accent_ruby: Rgba      // Cool ruby shadow
+    pub accent_soft: Rgba      // Subtle crimson tint
     pub ok: Rgba
     pub warn: Rgba
     pub danger: Rgba
@@ -48,76 +50,100 @@ pub struct Palette {
 pub fn Palette.dark() -> Palette {
     Palette {
         is_dark: true,
-        bg_sunken: Rgba { r: 16u8, g: 16u8, b: 16u8 },
-        bg_base: Rgba { r: 25u8, g: 25u8, b: 25u8 },
-        bg_surface: Rgba { r: 31u8, g: 31u8, b: 31u8 },
-        bg_elevated: Rgba { r: 41u8, g: 41u8, b: 41u8 },
-        bg_selected: Rgba { r: 53u8, g: 53u8, b: 53u8 },
-        border: Rgba { r: 53u8, g: 53u8, b: 53u8 },
-        border_accent: Rgba { r: 145u8, g: 51u8, b: 39u8 },
-        text_primary: Rgba { r: 245u8, g: 245u8, b: 245u8 },
-        text_muted: Rgba { r: 187u8, g: 187u8, b: 187u8 },
-        text_faint: Rgba { r: 153u8, g: 153u8, b: 153u8 },
-        accent: Rgba { r: 255u8, g: 73u8, b: 53u8 },
-        accent_bright: Rgba { r: 255u8, g: 121u8, b: 94u8 },
-        accent_soft: Rgba { r: 255u8, g: 73u8, b: 53u8, a: 42u8 },
-        ok: Rgba { r: 74u8, g: 222u8, b: 128u8 },
-        warn: Rgba { r: 245u8, g: 176u8, b: 65u8 },
-        danger: Rgba { r: 251u8, g: 113u8, b: 133u8 },
+        bg_sunken: Rgba { r: 14u8, g: 15u8, b: 18u8 },       // #0E0F12
+        bg_base: Rgba { r: 11u8, g: 12u8, b: 14u8 },         // #0B0C0E
+        bg_surface: Rgba { r: 18u8, g: 20u8, b: 23u8 },      // #121417
+        bg_elevated: Rgba { r: 24u8, g: 26u8, b: 31u8 },     // #181A1F
+        bg_selected: Rgba { r: 35u8, g: 38u8, b: 46u8 },     // #23262E
+        border: Rgba { r: 34u8, g: 37u8, b: 44u8 },          // #22252C
+        border_accent: Rgba { r: 184u8, g: 29u8, b: 36u8 },  // #B81D24
+        text_primary: Rgba { r: 243u8, g: 244u8, b: 246u8 }, // #F3F4F6
+        text_muted: Rgba { r: 156u8, g: 163u8, b: 175u8 },   // #9CA3AF
+        text_faint: Rgba { r: 107u8, g: 114u8, b: 128u8 },   // #6B7280
+        accent: Rgba { r: 255u8, g: 59u8, b: 48u8 },         // #FF3B30
+        accent_bright: Rgba { r: 255u8, g: 98u8, b: 87u8 },  // #FF6257
+        accent_warm: Rgba { r: 255u8, g: 138u8, b: 76u8 },   // #FF8A4C
+        accent_ruby: Rgba { r: 184u8, g: 29u8, b: 36u8 },    // #B81D24
+        accent_soft: Rgba { r: 255u8, g: 59u8, b: 48u8, a: 30u8 },
+        ok: Rgba { r: 52u8, g: 211u8, b: 153u8 },            // #34D399
+        warn: Rgba { r: 245u8, g: 158u8, b: 11u8 },          // #F59E0B
+        danger: Rgba { r: 255u8, g: 59u8, b: 48u8 },         // #FF3B30
     }
 }
 
 pub fn Palette.light() -> Palette {
     Palette {
         is_dark: false,
-        bg_sunken: Rgba { r: 244u8, g: 244u8, b: 244u8 },
-        bg_base: Rgba { r: 255u8, g: 255u8, b: 255u8 },
-        bg_surface: Rgba { r: 250u8, g: 250u8, b: 250u8 },
-        bg_elevated: Rgba { r: 238u8, g: 238u8, b: 238u8 },
-        bg_selected: Rgba { r: 229u8, g: 229u8, b: 229u8 },
-        border: Rgba { r: 221u8, g: 221u8, b: 221u8 },
-        border_accent: Rgba { r: 193u8, g: 52u8, b: 34u8 },
-        text_primary: Rgba { r: 25u8, g: 25u8, b: 25u8 },
-        text_muted: Rgba { r: 85u8, g: 85u8, b: 85u8 },
-        text_faint: Rgba { r: 104u8, g: 104u8, b: 104u8 },
-        accent: Rgba { r: 195u8, g: 46u8, b: 26u8 },
-        accent_bright: Rgba { r: 229u8, g: 56u8, b: 32u8 },
-        accent_soft: Rgba { r: 195u8, g: 46u8, b: 26u8, a: 28u8 },
-        ok: Rgba { r: 22u8, g: 142u8, b: 74u8 },
-        warn: Rgba { r: 176u8, g: 112u8, b: 8u8 },
-        danger: Rgba { r: 185u8, g: 28u8, b: 48u8 },
+        bg_sunken: Rgba { r: 245u8, g: 245u8, b: 247u8 },    // #F5F5F7
+        bg_base: Rgba { r: 255u8, g: 255u8, b: 255u8 },      // #FFFFFF
+        bg_surface: Rgba { r: 255u8, g: 255u8, b: 255u8 },   // #FFFFFF
+        bg_elevated: Rgba { r: 240u8, g: 241u8, b: 244u8 },  // #F0F1F4
+        bg_selected: Rgba { r: 228u8, g: 230u8, b: 236u8 },  // #E4E6EC
+        border: Rgba { r: 228u8, g: 229u8, b: 233u8 },       // #E4E5E9
+        border_accent: Rgba { r: 217u8, g: 43u8, b: 34u8 },  // #D92B22
+        text_primary: Rgba { r: 17u8, g: 19u8, b: 24u8 },    // #111318
+        text_muted: Rgba { r: 90u8, g: 96u8, b: 109u8 },     // #5A606D
+        text_faint: Rgba { r: 138u8, g: 144u8, b: 158u8 },   // #8A909E
+        accent: Rgba { r: 217u8, g: 43u8, b: 34u8 },         // #D92B22
+        accent_bright: Rgba { r: 240u8, g: 68u8, b: 56u8 },  // #F04438
+        accent_warm: Rgba { r: 232u8, g: 111u8, b: 58u8 },   // #E86F3A
+        accent_ruby: Rgba { r: 153u8, g: 27u8, b: 27u8 },    // #991B1B
+        accent_soft: Rgba { r: 217u8, g: 43u8, b: 34u8, a: 24u8 },
+        ok: Rgba { r: 16u8, g: 145u8, b: 86u8 },
+        warn: Rgba { r: 202u8, g: 118u8, b: 6u8 },
+        danger: Rgba { r: 217u8, g: 43u8, b: 34u8 },
     }
 }
 
-/// 8-color chart series palette anchored in Blood Crimson.
+/// Refined 8-color chart series palette: primary Blood Crimson + Linear-grade secondary comparison hues.
 pub fn series_color(index: u64, is_dark: bool) -> Rgba {
     let idx = index % 8
     if is_dark {
         match idx {
-            0 => Rgba { r: 255u8, g: 73u8, b: 53u8 }    // Blood Crimson
-            1 => Rgba { r: 255u8, g: 107u8, b: 122u8 }  // Coral Rose
-            2 => Rgba { r: 245u8, g: 158u8, b: 11u8 }   // Amber
-            3 => Rgba { r: 56u8, g: 189u8, b: 248u8 }   // Cyan
-            4 => Rgba { r: 52u8, g: 211u8, b: 153u8 }   // Emerald
-            5 => Rgba { r: 167u8, g: 139u8, b: 250u8 }  // Violet
-            6 => Rgba { r: 251u8, g: 146u8, b: 60u8 }   // Orange
-            _ => Rgba { r: 148u8, g: 163u8, b: 184u8 }  // Cool Slate
+            0 => Rgba { r: 255u8, g: 59u8, b: 48u8 }    // Blood Crimson #FF3B30
+            1 => Rgba { r: 124u8, g: 141u8, b: 166u8 }  // Cool Slate Blue #7C8DA6
+            2 => Rgba { r: 56u8, g: 189u8, b: 248u8 }   // Crisp Teal #38BDF8
+            3 => Rgba { r: 245u8, g: 158u8, b: 11u8 }   // Warm Amber #F59E0B
+            4 => Rgba { r: 167u8, g: 139u8, b: 250u8 }  // Soft Violet #A78BFA
+            5 => Rgba { r: 52u8, g: 211u8, b: 153u8 }   // Sage Emerald #34D399
+            6 => Rgba { r: 251u8, g: 113u8, b: 133u8 }  // Rose #FB7185
+            _ => Rgba { r: 148u8, g: 163u8, b: 184u8 }  // Pewter #94A3B8
         }
     } else {
         match idx {
-            0 => Rgba { r: 195u8, g: 46u8, b: 26u8 }
-            1 => Rgba { r: 225u8, g: 75u8, b: 92u8 }
-            2 => Rgba { r: 217u8, g: 119u8, b: 6u8 }
-            3 => Rgba { r: 2u8, g: 132u8, b: 199u8 }
-            4 => Rgba { r: 5u8, g: 150u8, b: 105u8 }
-            5 => Rgba { r: 124u8, g: 58u8, b: 237u8 }
-            6 => Rgba { r: 234u8, g: 88u8, b: 12u8 }
-            _ => Rgba { r: 100u8, g: 116u8, b: 139u8 }
+            0 => Rgba { r: 217u8, g: 43u8, b: 34u8 }    // Signal Crimson #D92B22
+            1 => Rgba { r: 91u8, g: 110u8, b: 138u8 }   // Deep Slate Blue #5B6E8A
+            2 => Rgba { r: 2u8, g: 132u8, b: 199u8 }    // Crisp Teal #0284C7
+            3 => Rgba { r: 217u8, g: 119u8, b: 6u8 }    // Warm Amber #D97706
+            4 => Rgba { r: 124u8, g: 58u8, b: 237u8 }   // Soft Violet #7C3AED
+            5 => Rgba { r: 5u8, g: 150u8, b: 105u8 }    // Sage Emerald #059669
+            6 => Rgba { r: 225u8, g: 29u8, b: 72u8 }    // Rose #E11D48
+            _ => Rgba { r: 100u8, g: 116u8, b: 139u8 }  // Pewter #64748B
         }
     }
 }
 
-/// Compact human-readable numeric formatting matching Analytico's `formatValue.ts` (`1.2M`, `42.5K`, `$120`).
+/// Approximate WCAG relative luminance contrast ratio between two opaque colors (1.0..21.0).
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f64 {
+    let la = rel_lum(a)
+    let lb = rel_lum(b)
+    let hi = if la > lb { la } else { lb }
+    let lo = if la > lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+priv fn rel_lum(c: Rgba) -> f64 {
+    let r = linearize_srgb(c.r.to_f64() / 255.0)
+    let g = linearize_srgb(c.g.to_f64() / 255.0)
+    let b = linearize_srgb(c.b.to_f64() / 255.0)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn linearize_srgb(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { v * v }
+}
+
+/// Compact human-readable numeric formatting (`1.2M`, `42.5K`, `$120`).
 pub fn format_compact(val: f64, fmt: engine.ColumnFormat) -> str {
     let neg = val < 0.0
     let av = if neg { -val } else { val }

@@ -1,128 +1,279 @@
 namespace tracer
 
-// Explicit commands only: analytical questions fall through to the planner.
-priv fn route_request(s: AppState, text: str) -> Option<Msg> {
-    let t = ai.to_lower_ascii(text.trim())
-    if t == "undo that" || t == "undo that change" { return .Some(.UndoAction) }
-    if t == "redo that" { return .Some(.RedoAction) }
-    if t == "import" || t == "import a file" { return .Some(.OpenImportDialog) }
-    if t == "show source rows" { return .Some(.ShowRows) }
-    if t.starts_with("join ") || t.starts_with("append ") || t.starts_with("union ") {
-        let parts = t.split(" on ")
-        for i in 0..s.datasets.len() {
-            if s.active_idx == .Some(i) { continue }
-            let name = ai.to_lower_ascii(s.datasets[i].name)
-            if t == "append ${name}" || t == "union ${name}" || (s.datasets.len() == 2 && t == "union datasets") {
-                return .Some(.Combine { right: i, key: "", union_rows: true })
-            }
-            if parts.len() == 2 && (parts[0] == "join ${name}" || (s.datasets.len() == 2 && parts[0] == "join datasets")) {
-                return .Some(.Combine { right: i, key: parts[1].trim(), union_rows: false })
-            }
-        }
+// Compact dataset, lens, filter, and display helpers shared by state, chart GPU, and views.
+
+pub fn resolve_gapminder_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Fs.exists("assets/datasets/gapminder.csv") ?? false {
+        return "assets/datasets/gapminder.csv"
     }
-    if t == "combine these two datasets" || t == "join datasets" { return .Some(.JoinFirstTwoDatasets) }
-    if t == "show insights" || t == "show me insights" { return .Some(.ShowInsights) }
-    if t == "show sql" { return .Some(.ShowSql) }
-    if t == "sort by value" || t == "sort by label" {
-        if s.current_query is .Some(q) {
-            let next = q.clone()
-            next.sort_by = if t == "sort by label" { engine.SortBy.Label } else { engine.SortBy.Value }
-            return .Some(.RunQuery(move next))
-        }
-    }
-    if t.starts_with("export ") || t.starts_with("save as ") {
-        if t.ends_with("pdf") { return .Some(.ExportPdf) }
-        if t.ends_with("svg") { return .Some(.ExportSvg) }
-        if t.ends_with("png") { return .Some(.ExportPng) }
-        if t.ends_with("csv") { return .Some(.ExportCsv) }
-    }
-    if t == "pin this" || t == "pin this to the dashboard" || t == "add this to the dashboard" { return .Some(.PinCurrentChart) }
-    if t.contains("dashboard") && (t.contains("everything") || t.contains("our findings") || t.contains("these charts")) { return .Some(.BuildFromHistory) }
-    if t.contains("forecast") {
-        for w in t.split(" ") {
-            let n = std.num.parse_u64(w) ?? 0
-            if n > 0 { return .Some(.Forecast(n)) }
-        }
-        if t.contains("quarter") { return .Some(.Forecast(3)) }
-        return .Some(.Forecast(6))
-    }
-    if t.contains("regression") || t.contains("correlat") {
-        if s.active_meta() is .Some(meta) {
-            let fields: Vec<str> = []
-            for c in meta.columns {
-                if c.role == .Metric && (t.contains(ai.to_lower_ascii(c.key)) || t.contains(ai.to_lower_ascii(c.display_name))) { fields.push(c.key.clone()) }
-            }
-            if fields.len() == 2 { return .Some(.RegressionPair { x: fields[1].clone(), y: fields[0].clone() }) }
-        }
-        return .Some(.RunOlsRegression)
-    }
-    if t.contains("k-means") || t.contains("cluster") { return .Some(.RunKMeansCluster) }
-    if t.contains("t-test") || t.contains("t test") { return .Some(.RunWelchTTest) }
-    if t.contains("monte carlo") || t.contains("simulation") { return .Some(.RunMonteCarlo) }
-    if t.starts_with("make it ") || t.starts_with("switch to ") || t.starts_with("change it to ") {
-        if t.contains("line") { return .Some(.SetChartType(.Line)) }
-        if t.contains("bar") { return .Some(.SetChartType(.Bar)) }
-        if t.contains("pie") { return .Some(.SetChartType(.Pie)) }
-        if t.contains("scatter") { return .Some(.SetChartType(.Scatter)) }
-        if t.contains("area") { return .Some(.SetChartType(.Area)) }
-    }
-    if t.starts_with("calculate ") || t.starts_with("create column ") || t.starts_with("add column ") {
-        let prefix = if t.starts_with("calculate ") { "calculate " } else if t.starts_with("create column ") { "create column " } else { "add column " }
-        let pieces = text.trim().split(text.trim()[0..prefix.len()])
-        if pieces.len() == 2 {
-            let assignment = pieces[1].split(" = ")
-            if assignment.len() == 2 && !assignment[0].trim().is_empty() && !assignment[1].trim().is_empty() {
-                return .Some(.Calculate { name: assignment[0].trim(), expression: assignment[1].trim() })
+    if std.os.argv0_bytes() is .Some(b) {
+        let exe = b.to_str() ?? ""
+        let parts = exe.split("/")
+        if parts.len() >= 3 {
+            let keep: Vec<str> = []
+            for idx in 0..(parts.len() - 2) { keep.push(parts[idx].clone()) }
+            let prefix = std.text.join(keep, "/")
+            let res_path = "${prefix}/Resources/assets/datasets/gapminder.csv"
+            if std.sys.Fs.exists(res_path) ?? false {
+                return res_path
             }
         }
     }
-    if t == "undo" || t == "undo last action" { return .Some(.UndoAction) }
-    if t == "redo" || t == "redo last action" { return .Some(.RedoAction) }
-    if t == "generate dashboard" || t == "create dashboard" || t == "generate a dashboard" || t == "create a dashboard" { return .Some(.AutoGenerateDashboard) }
-    if t == "pin chart" || t == "pin current chart" || t == "pin this chart" { return .Some(.PinCurrentChart) }
-    if t == "drop duplicate rows" || t == "remove duplicates" { return .Some(.CleanDropDuplicates) }
-    if t == "drop null rows" || t == "remove null rows" { return .Some(.CleanDropNulls) }
-    if t == "trim text" { return .Some(.CleanTrimText) }
-    if t == "clear filters" { return .Some(.ClearFilters) }
-    if t == "refresh dataset" { return .Some(.RefreshActiveDataset) }
-    if t == "join first two datasets" { return .Some(.JoinFirstTwoDatasets) }
-    if t == "open explore" { return .Some(.SelectTab(.Explore)) }
-    if t == "open data table" { return .Some(.SelectTab(.DataTable)) }
-    if t == "open dashboard" { return .Some(.SelectTab(.Dashboard)) }
-    if t == "open experiments" { return .Some(.SelectTab(.Experiments)) }
-    if t == "open settings" { return .Some(.SelectTab(.Settings)) }
-    if t == "bar chart" || t == "show a bar chart" { return .Some(.SetChartType(.Bar)) }
-    if t == "line chart" || t == "show a line chart" { return .Some(.SetChartType(.Line)) }
-    if t == "area chart" { return .Some(.SetChartType(.Area)) }
-    if t == "pie chart" { return .Some(.SetChartType(.Pie)) }
-    if t == "scatter chart" { return .Some(.SetChartType(.Scatter)) }
-    for i in 0..s.datasets.len() {
-        if t == "select dataset ${ai.to_lower_ascii(s.datasets[i].name)}" { return .Some(.SelectDataset(i)) }
+    if std.sys.Fs.exists("/Applications/Tracer.app/Contents/Resources/assets/datasets/gapminder.csv") ?? false {
+        return "/Applications/Tracer.app/Contents/Resources/assets/datasets/gapminder.csv"
     }
-    if t.starts_with("filter ") { return .Some(.FilterText(text.trim()[7..text.trim().len()].trim())) }
-    if t.starts_with("exclude ") || t.starts_with("only ") {
-        let n = if t.starts_with("exclude ") { 8u64 } else { 5u64 }
-        return .Some(.MatchValue { value: text.trim()[n..text.trim().len()].trim(), exclude: n == 8 })
-    }
-    .None
+    "assets/datasets/gapminder.csv"
 }
 
-priv fn parse_filter(meta: engine.DatasetMeta, text: str) -> Option<engine.FilterSpec> {
-    let raw = text.trim()
-    let operators = ["!=", ">=", "<=", "=", ">", "<"]
-    for i in 0..operators.len() {
-        let parts = raw.split(operators[i])
-        if parts.len() == 2 {
-            let col = parts[0].trim()
-            let value = parts[1].trim()
-            if value.is_empty() { return .None }
-            for c in meta.columns {
-                if ai.to_lower_ascii(c.key) == ai.to_lower_ascii(col) {
-                    let op: engine.FilterOp = if i == 0 { engine.FilterOp.Neq } else if i == 1 { .Gte } else if i == 2 { .Lte } else if i == 3 { .Eq } else if i == 4 { .Gt } else { .Lt }
-                    return .Some(engine.FilterSpec { column: c.key.clone(), op, value })
-                }
-            }
+pub fn format_commas(n: u64) -> str {
+    let raw = "${n}"
+    if raw.len() <= 3 { return raw }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 3)
+    let bytes = std.bytes.of_str(raw)
+    let len = bytes.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(bytes[i])
+    }
+    out.to_str() ?? raw
+}
+
+pub fn format_compact_count(n: u64) -> str {
+    if n >= 1_000_000_000 {
+        let d = n / 100_000_000
+        return "${d / 10}.${d % 10}B"
+    }
+    if n >= 1_000_000 {
+        let d = n / 100_000
+        let whole = d / 10
+        let frac = d % 10
+        return if frac == 0 { "${whole}M" } else { "${whole}.${frac}M" }
+    }
+    if n >= 1_000 {
+        let d = n / 100
+        let whole = d / 10
+        let frac = d % 10
+        return if frac == 0 { "${whole}K" } else { "${whole}.${frac}K" }
+    }
+    "${n}"
+}
+
+pub fn format_shape_compact(rows: u64, cols: u64) -> str {
+    "${format_compact_count(rows)} · ${cols}c"
+}
+
+pub fn format_shape_full(rows: u64, cols: u64) -> str {
+    let rs = if rows == 1 { "row" } else { "rows" }
+    let cs = if cols == 1 { "col" } else { "cols" }
+    "${format_commas(rows)} ${rs} · ${cols} ${cs}"
+}
+
+pub fn truncate_middle_safe(s: str, max_len: u64) -> str {
+    if s.len() <= max_len || max_len < 6 { return s.clone() }
+    let cut = s.floor_char_boundary(max_len - 1)
+    "${s[0..cut]}…"
+}
+
+pub fn dataset_sf_symbol(fmt: engine.FileFormat) -> str {
+    match fmt {
+        .Parquet => "cylinder.split.1x2"
+        .Json => "curlybraces"
+        .Xlsx => "tablecells"
+        .Tsv => "doc.plaintext"
+        .Csv => "tablecells"
+    }
+}
+
+pub fn col_display_label(meta: engine.DatasetMeta, key: str) -> str {
+    if key.is_empty() { return "Overall" }
+    if key == "__row_count__" { return "Row count" }
+    for c in meta.columns {
+        if c.key == key { return c.display_name.clone() }
+    }
+    key.clone()
+}
+
+pub fn col_format_of(meta: engine.DatasetMeta, key: str) -> engine.ColumnFormat {
+    for c in meta.columns {
+        if c.key == key { return c.format }
+    }
+    .Number
+}
+
+pub fn col_type_short(dtype: str) -> str {
+    if dtype == "BIGINT" || dtype == "UBIGINT" || dtype == "INTEGER" { return "int" }
+    if dtype == "DOUBLE" || dtype == "FLOAT" || dtype == "DECIMAL" { return "num" }
+    if dtype == "DATE" { return "date" }
+    if dtype == "TIMESTAMP" { return "time" }
+    if dtype == "BOOLEAN" { return "bool" }
+    "str"
+}
+
+pub fn is_numeric_duck_type(dtype: str) -> bool {
+    dtype == "BIGINT" || dtype == "UBIGINT" || dtype == "INTEGER"
+        || dtype == "SMALLINT" || dtype == "TINYINT" || dtype == "HUGEINT"
+        || dtype == "DOUBLE" || dtype == "FLOAT" || dtype == "DECIMAL"
+}
+
+/// Format numeric table cells cleanly: trim trailing `.0` on whole floats and insert
+/// thousands separators on integer parts (skipping commas on temporal columns like `year`).
+pub fn format_table_cell(raw: str, dtype: str, is_temporal: bool) -> str {
+    if raw.is_empty() || !is_numeric_duck_type(dtype) {
+        return raw.clone()
+    }
+    let bytes = std.bytes.of_str(raw)
+    let start: u64 = 0u64
+    let neg = false
+    if bytes[0] == 45u8 {
+        neg = true
+        start = 1u64
+    }
+    if start >= bytes.len() { return raw.clone() }
+    let dot_idx: i64 = -1
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if b == 46u8 {
+            if dot_idx >= 0 { return raw.clone() }
+            dot_idx = i.to_i64()
+        } else if b < 48u8 || b > 57u8 {
+            // Pass through scientific notation or non-decimal strings unchanged
+            return raw.clone()
         }
     }
-    .None
+    let int_end = if dot_idx >= 0 { dot_idx.to_u64() } else { bytes.len() }
+    if int_end <= start { return raw.clone() }
+    let int_part = raw[start..int_end]
+    let frac_part = if dot_idx >= 0 { raw[(dot_idx.to_u64() + 1u64)..bytes.len()] } else { "" }
+
+    let has_nonzero_frac = false
+    let fb = std.bytes.of_str(frac_part)
+    for j in 0..fb.len() {
+        if fb[j] != 48u8 {
+            has_nonzero_frac = true
+            break
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 3 + 2)
+    if neg { out.push_byte(45u8) }
+    let ib = std.bytes.of_str(int_part)
+    let ilen = ib.len()
+    let add_commas = !is_temporal && ilen > 3u64
+    for i in 0..ilen {
+        if add_commas && i > 0u64 && (ilen - i) % 3u64 == 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(ib[i])
+    }
+    if has_nonzero_frac {
+        out.push_byte(46u8)
+        // Trim trailing zeros after a non-zero fractional digit
+        let trim_end = fb.len()
+        while trim_end > 0u64 && fb[trim_end - 1u64] == 48u8 {
+            trim_end -= 1u64
+        }
+        out.push_str(frac_part[0..trim_end])
+    }
+    out.to_str() ?? raw.clone()
+}
+
+pub fn agg_short_label(a: engine.Aggregation) -> str {
+    match a {
+        .Sum => "Sum"
+        .Mean => "Avg"
+        .Median => "Median"
+        .Count => "Count"
+        .Min => "Min"
+        .Max => "Max"
+    }
+}
+
+pub fn chart_type_short(c: engine.ChartType) -> str {
+    match c {
+        .Bar => "Bar"
+        .Line => "Line"
+        .Area => "Area"
+        .Pie => "Pie"
+        .Scatter => "Scatter"
+        .Histogram => "Histogram"
+        .Boxplot => "Boxplot"
+        .Heatmap => "Heatmap"
+        .Composed => "Composed"
+        .Empty => "Empty"
+    }
+}
+
+pub fn sort_short_label(sb: engine.SortBy) -> str {
+    match sb {
+        .Value => "Value"
+        .Label => "Label"
+    }
+}
+
+pub fn filter_op_display(op: engine.FilterOp) -> str {
+    match op {
+        .Eq => "="
+        .Neq => "≠"
+        .Gt => ">"
+        .Lt => "<"
+        .Gte => "≥"
+        .Lte => "≤"
+        .Contains => "~"
+        .InValues => "in"
+        .Range => "in"
+    }
+}
+
+pub fn format_filter_chip(meta: engine.DatasetMeta, f: engine.FilterSpec) -> str {
+    let lbl = col_display_label(meta, f.column)
+    if f.op == .InValues {
+        return "${lbl} in ${std.text.join(f.values, ", ")}"
+    }
+    if f.op == .Range {
+        return "${lbl} ${f.min_val}–${f.max_val}"
+    }
+    "${lbl} ${filter_op_display(f.op)} ${f.value}"
+}
+
+pub fn friendly_chart_title(meta: engine.DatasetMeta, q: engine.AggregateQuery) -> str {
+    let y_name = if q.y_axis_keys.is_empty() {
+        "rows"
+    } else if q.y_axis_keys.len() == 1 {
+        col_display_label(meta, q.y_axis_keys[0])
+    } else {
+        "${col_display_label(meta, q.y_axis_keys[0])} vs ${col_display_label(meta, q.y_axis_keys[1])}"
+    }
+    let agg_s = engine.agg_label(q.aggregation)
+    if q.x_axis_key.is_empty() {
+        return "${agg_s} of ${y_name}"
+    }
+    let x_name = col_display_label(meta, q.x_axis_key)
+    if !q.compare_by.is_empty() {
+        let cmp_name = col_display_label(meta, q.compare_by)
+        return "${agg_s} ${y_name} by ${x_name} · ${cmp_name}"
+    }
+    if q.aggregation == .Count && q.y_axis_keys.is_empty() {
+        return "Row count by ${x_name}"
+    }
+    "${agg_s} ${y_name} by ${x_name}"
+}
+
+pub fn is_same_chart_type_selectable(ct: engine.ChartType) -> bool {
+    ct == .Bar || ct == .Line || ct == .Area || ct == .Pie || ct == .Scatter
+}
+
+pub fn model_tier_label(t: ai.ModelTier) -> str {
+    match t {
+        .Luna => "Luna"
+        .Sol => "Sol"
+        .Astra => "Astra"
+    }
+}
+
+pub fn file_ext_from_path(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() < 2 { return "csv" }
+    ai.to_lower_ascii(parts[parts.len() - 1])
 }

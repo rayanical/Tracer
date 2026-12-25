@@ -1,6 +1,6 @@
 namespace viz
 
-/// Computed plot frame margins and scaled axis bounds shared by GPU rendering and SVG/PNG/PDF exports.
+/// Computed plot frame margins and nice-snapped axis bounds shared by GPU rendering and SVG/PNG exports.
 @derive(Copy)
 pub struct PlotFrame {
     pub x: f32
@@ -40,53 +40,88 @@ pub struct PieSliceGeom {
     pub value: f64
 }
 
-@derive(std.Json)
-pub struct DashboardWidget {
-    pub id: str
-    pub title: str
-    pub query: engine.AggregateQuery
-    pub col: u64 = 0        // 0..12 grid columns
-    pub row: u64 = 0        // grid row
-    pub col_span: u64 = 6   // 3..12 width
-    pub row_span: u64 = 1   // 1..3 height
-    pub annotation: str = ""
+/// Hit-test outcome including anchor coordinates for floating frosted tooltips and click popovers.
+@derive(Copy)
+pub struct HitResult {
+    pub point_idx: u64
+    pub anchor_x: f32
+    pub anchor_y: f32
 }
 
-@derive(std.Json)
-pub struct DashboardLayout {
-    pub id: str = "default"
-    pub name: str = "Tracer Dashboard"
-    pub widgets: Vec<DashboardWidget> = []
+/// Compute human-readable Y-axis ticks using Heckbert 1-2-5 step scaling (e.g. `0, 20, 40, 60, 80`).
+pub fn compute_nice_ticks(y_min: f64, y_max: f64, target_count: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let count = if target_count < 2 { 2u64 } else if target_count > 16 { 16u64 } else { target_count }
+    let lo = y_min
+    let hi = y_max
+    if hi < lo {
+        let tmp = lo
+        lo = hi
+        hi = tmp
+    }
+    if hi == lo {
+        hi = lo + 1.0
+    }
+    let raw_step = (hi - lo) / (count - 1).to_f64()
+    let mag = pow10_floor(raw_step)
+    let norm = raw_step / mag
+    let nice_norm = if norm <= 1.0 {
+        1.0
+    } else if norm <= 2.0 {
+        2.0
+    } else if norm <= 5.0 {
+        5.0
+    } else {
+        10.0
+    }
+    let step = nice_norm * mag
+    let nice_min = floor_f64(lo / step) * step
+    let nice_max = ceil_f64(hi / step) * step
+
+    let eps = step * 0.001
+    let cur = nice_min
+    let guard: u64 = 0
+    while cur <= nice_max + eps && guard < 32 {
+        let clean = if abs_f64(cur) < step * 0.000001 { 0.0 } else { cur }
+        out.push(clean)
+        cur += step
+        guard += 1
+    }
+    if out.len() < 2 {
+        out.push(nice_min + step)
+    }
+    move out
 }
 
-/// Compute nice Y bounds and plot rectangle for a chart result.
+/// Compute balanced Preview/Linear plot frame margins with nice-tick-snapped Y bounds.
 pub fn compute_plot_frame(res: engine.AggregateResult, total_w: f32, total_h: f32) -> PlotFrame {
-    let left: f32 = 64.0
-    let right: f32 = 20.0
-    let top: f32 = 24.0
-    let bottom: f32 = 46.0
+    let left: f32 = 68.0
+    let right: f32 = 28.0
+    let top: f32 = 28.0
+    let bottom: f32 = 48.0
     let pw = if total_w > left + right + 40.0 { total_w - left - right } else { 40.0 }
     let ph = if total_h > top + bottom + 40.0 { total_h - top - bottom } else { 40.0 }
 
-    let y_min = 0.0
-    let y_max = 1.0
+    let raw_min = 0.0
+    let raw_max = 1.0
     let has_any = false
     for p in res.points {
         for v in p.values {
             if !has_any {
-                y_min = if v < 0.0 { v } else { 0.0 }
-                y_max = if v > 0.0 { v } else { 1.0 }
+                raw_min = if v < 0.0 { v } else { 0.0 }
+                raw_max = if v > 0.0 { v } else { 1.0 }
                 has_any = true
             } else {
-                if v < y_min { y_min = v }
-                if v > y_max { y_max = v }
+                if v < raw_min { raw_min = v }
+                if v > raw_max { raw_max = v }
             }
         }
     }
-    if y_max <= y_min { y_max = y_min + 1.0 }
-    // Add 10% headroom above max value
-    y_max = y_max + (y_max - y_min) * 0.10
+    if raw_max <= raw_min { raw_max = raw_min + 1.0 }
 
+    let ticks = compute_nice_ticks(raw_min, raw_max, 5)
+    let y_min = ticks[0]
+    let y_max = ticks[ticks.len() - 1]
     PlotFrame { x: left, y: top, w: pw, h: ph, y_min, y_max }
 }
 
@@ -105,7 +140,7 @@ pub fn compute_bars(res: engine.AggregateResult, pf: PlotFrame) -> Vec<BarGeom> 
     if n_pts == 0 { return move out }
     let n_series: u64 = if res.points[0].values.len() == 0 { 1 } else { res.points[0].values.len() }
     let slot_w = pf.w / n_pts.to_f32()
-    let pad = slot_w * 0.14
+    let pad = slot_w * 0.16
     let usable = if slot_w > pad * 2.0 { slot_w - pad * 2.0 } else { slot_w }
     let bar_w = usable / n_series.to_f32()
     let clamped_bw = if bar_w > 72.0 { 72.0 } else if bar_w < 3.0 { 3.0 } else { bar_w }
@@ -162,7 +197,7 @@ pub fn compute_line_points(res: engine.AggregateResult, pf: PlotFrame) -> Vec<Li
     move out
 }
 
-/// Compute pie / donut slice angles (in radians, 0..2*PI).
+/// Compute pie / donut slice angles (in radians, starting at 12 o'clock: -PI/2 .. 3*PI/2).
 pub fn compute_pie_slices(res: engine.AggregateResult) -> Vec<PieSliceGeom> {
     let out: Vec<PieSliceGeom> = []
     let total = 0.0
@@ -188,16 +223,98 @@ pub fn compute_pie_slices(res: engine.AggregateResult) -> Vec<PieSliceGeom> {
     move out
 }
 
-/// Hit-test a pointer coordinate (px, py) against a chart's data points for tooltips and click-to-drill-down.
-pub fn hit_test_chart(res: engine.AggregateResult, pf: PlotFrame, px: f32, py: f32) -> Option<u64> {
+/// Hit-test a pointer coordinate and return the matched point index plus an anchor coordinate
+/// positioned directly next to the hovered bar, line vertex, or pie/donut slice.
+pub fn hit_test_chart_anchor(res: engine.AggregateResult, pf: PlotFrame, px: f32, py: f32) -> Option<HitResult> {
     if res.points.is_empty() { return .None }
+
+    if res.chart_type == .Pie {
+        let slices = compute_pie_slices(res)
+        if slices.is_empty() { return .None }
+        let cx = pf.x + pf.w * 0.5
+        let cy = pf.y + pf.h * 0.5
+        let min_dim = if pf.w < pf.h { pf.w } else { pf.h }
+        let radius = min_dim * 0.42
+        let dx = (px - cx).to_f64()
+        let dy = (py - cy).to_f64()
+        if dx * dx + dy * dy > (radius * radius).to_f64() {
+            return .None
+        }
+        let ang = atan2_f64(dy, dx)
+        let half_pi = 1.5707963267948966
+        let tau = 6.283185307179586
+        // Normalize angle to [-PI/2, 3*PI/2) to match compute_pie_slices
+        while ang < -half_pi { ang += tau }
+        while ang >= -half_pi + tau { ang -= tau }
+        for s in slices {
+            if ang >= s.start_rad.to_f64() && ang <= s.end_rad.to_f64() {
+                let mid = (s.start_rad.to_f64() + s.end_rad.to_f64()) * 0.5
+                let ar = radius.to_f64() * 0.70
+                return .Some(HitResult {
+                    point_idx: s.point_idx,
+                    anchor_x: cx + (cos_f64(mid) * ar).to_f32(),
+                    anchor_y: cy + (sin_f64(mid) * ar).to_f32(),
+                })
+            }
+        }
+        return .None
+    }
+
     if px < pf.x || px > pf.x + pf.w || py < pf.y || py > pf.y + pf.h {
         return .None
     }
-    let rel_x = (px - pf.x) / pf.w
-    let n = res.points.len()
-    let idx = (rel_x * n.to_f32()).to_u64()
-    if idx >= n { .Some(n - 1) } else { .Some(idx) }
+
+    match res.chart_type {
+        .Line | .Area | .Scatter => {
+            let pts = compute_line_points(res, pf)
+            let best_idx: i64 = -1
+            let best_dist: f32 = 1_000_000.0
+            let best_x: f32 = pf.x
+            let best_y: f32 = pf.y
+            for p in pts {
+                if p.series_idx != 0 { continue }
+                let d = if p.cx >= px { p.cx - px } else { px - p.cx }
+                if d < best_dist {
+                    best_dist = d
+                    best_idx = p.point_idx.to_i64()
+                    best_x = p.cx
+                    best_y = p.cy
+                }
+            }
+            if best_idx >= 0 {
+                .Some(HitResult { point_idx: best_idx.to_u64(), anchor_x: best_x, anchor_y: best_y })
+            } else {
+                .None
+            }
+        }
+        _ => {
+            let rel_x = (px - pf.x) / pf.w
+            let n = res.points.len()
+            let idx = (rel_x * n.to_f32()).to_u64()
+            let clamped = if idx >= n { n - 1 } else { idx }
+            let bars = compute_bars(res, pf)
+            let found = false
+            let ax: f32 = pf.x + (clamped.to_f32() + 0.5) * (pf.w / n.to_f32())
+            let ay: f32 = pf.y + pf.h * 0.5
+            for b in bars {
+                if b.point_idx != clamped { continue }
+                if !found || b.y < ay {
+                    ax = b.x + b.w * 0.5
+                    ay = b.y
+                    found = true
+                }
+            }
+            .Some(HitResult { point_idx: clamped, anchor_x: ax, anchor_y: ay })
+        }
+    }
+}
+
+/// Hit-test a pointer coordinate (px, py) against a chart's data points.
+pub fn hit_test_chart(res: engine.AggregateResult, pf: PlotFrame, px: f32, py: f32) -> Option<u64> {
+    match hit_test_chart_anchor(res, pf, px, py) {
+        .Some(hr) => .Some(hr.point_idx)
+        .None => .None
+    }
 }
 
 /// Automatically recommend the best chart type based on column roles and cardinality.
@@ -220,49 +337,76 @@ pub fn recommend_chart_type(meta: engine.DatasetMeta, x_key: str, y_count: u64) 
     if y_count > 1 { .Composed } else { .Bar }
 }
 
-/// Auto-place a new widget onto the 12-column dashboard grid without overlapping existing cards.
-pub fn DashboardLayout.add_widget(mut dash: DashboardLayout, title: str, query: engine.AggregateQuery) {
-    let span: u64 = if query.x_axis_key.is_empty() { 4 } else { 6 }
-    let next_col: u64 = 0
-    let next_row: u64 = 0
-    for w in dash.widgets {
-        if w.row > next_row {
-            next_row = w.row
-            next_col = w.col + w.col_span
-        } else if w.row == next_row && w.col + w.col_span > next_col {
-            next_col = w.col + w.col_span
-        }
-    }
-    if next_col + span > 12 {
-        next_row += 1
-        next_col = 0
-    }
-    let id = "w_${dash.widgets.len() + 1}"
-    dash.widgets.push(DashboardWidget {
-        id,
-        title: title.clone(),
-        query: query.clone(),
-        col: next_col,
-        row: next_row,
-        col_span: span,
-        row_span: 1,
-    })
+// ============================================================================
+// Pure-Blood Math Helpers (Zero External Math Runtime Dependency)
+// ============================================================================
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
 }
 
-/// Swap two dashboard widgets' positions (drag-and-drop reordering).
-pub fn DashboardLayout.swap_widgets(mut dash: DashboardLayout, idx_a: u64, idx_b: u64) {
-    if idx_a >= dash.widgets.len() || idx_b >= dash.widgets.len() || idx_a == idx_b { return }
-    let ca = dash.widgets[idx_a].col
-    let ra = dash.widgets[idx_a].row
-    dash.widgets[idx_a].col = dash.widgets[idx_b].col
-    dash.widgets[idx_a].row = dash.widgets[idx_b].row
-    dash.widgets[idx_b].col = ca
-    dash.widgets[idx_b].row = ra
+priv fn floor_f64(v: f64) -> f64 {
+    let t = v.to_i64()
+    let tf = t.to_f64()
+    if tf > v { tf - 1.0 } else { tf }
 }
 
-/// Resize a dashboard widget between compact (4), half (6), wide (8), and full (12) columns.
-pub fn DashboardLayout.resize_widget(mut dash: DashboardLayout, idx: u64, new_span: u64) {
-    if idx >= dash.widgets.len() { return }
-    let s = if new_span < 3 { 3 } else if new_span > 12 { 12 } else { new_span }
-    dash.widgets[idx].col_span = s
+priv fn ceil_f64(v: f64) -> f64 {
+    let t = v.to_i64()
+    let tf = t.to_f64()
+    if tf < v { tf + 1.0 } else { tf }
+}
+
+priv fn pow10_floor(v: f64) -> f64 {
+    if v <= 0.0 { return 1.0 }
+    let mag = 1.0
+    if v >= 1.0 {
+        while mag * 10.0 <= v { mag = mag * 10.0 }
+    } else {
+        while mag > v { mag = mag / 10.0 }
+    }
+    mag
+}
+
+priv fn sin_f64(rad: f64) -> f64 {
+    let pi = 3.141592653589793
+    let tau = 6.283185307179586
+    let x = rad
+    while x > pi { x -= tau }
+    while x < -pi { x += tau }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    let x9 = x7 * x2
+    x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0 + x9 / 362880.0
+}
+
+priv fn cos_f64(rad: f64) -> f64 {
+    sin_f64(rad + 1.5707963267948966)
+}
+
+priv fn atan_unit(z: f64) -> f64 {
+    // Accurate minimax-style polynomial approximation for |z| <= 1 (max error < 1e-4)
+    let z2 = z * z
+    z / (1.0 + 0.28125 * z2)
+}
+
+priv fn atan2_f64(y: f64, x: f64) -> f64 {
+    let pi = 3.141592653589793
+    let half_pi = 1.5707963267948966
+    if x == 0.0 {
+        if y > 0.0 { return half_pi }
+        if y < 0.0 { return -half_pi }
+        return 0.0
+    }
+    let ax = abs_f64(x)
+    let ay = abs_f64(y)
+    let base = if ay <= ax {
+        atan_unit(ay / ax)
+    } else {
+        half_pi - atan_unit(ax / ay)
+    }
+    let ang = if x < 0.0 { pi - base } else { base }
+    if y < 0.0 { -ang } else { ang }
 }

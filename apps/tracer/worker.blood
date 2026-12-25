@@ -1,0 +1,238 @@
+namespace tracer
+
+/// Commands dispatched off the UI thread to the single-owner DuckDB worker task.
+/// Every query/window/import command carries a monotonic generation counter so superseded
+/// results are cleanly discarded on the UI thread (latest action wins).
+pub enum WorkerCmd {
+    ImportFile { gen: u64, path: str }
+    RemoveDataset { dataset_id: str }
+    RunQuery { gen: u64, query: engine.AggregateQuery, need_insights: bool }
+    FetchTableWindow {
+        gen: u64
+        dataset_id: str
+        filters: Vec<engine.FilterSpec>
+        sort_col: str
+        sort_desc: bool
+        offset: u64
+        limit: u64
+    }
+    Drilldown {
+        gen: u64
+        dataset_id: str
+        x_col: str
+        x_val: str
+        filters: Vec<engine.FilterSpec>
+        title: str
+    }
+    ExportChartSvg { path: str, chart: engine.AggregateResult, is_dark: bool }
+    ExportChartPng { path: str, chart: engine.AggregateResult, is_dark: bool }
+    ExportDatasetCsv { dataset_id: str, filters: Vec<engine.FilterSpec>, path: str }
+    Shutdown
+}
+
+/// Commands dispatched off the UI thread to the independent HTTP/AI worker task so
+/// network latency never stalls either rendering or local DuckDB queries.
+pub enum AiCmd {
+    PlanOnline {
+        gen: u64
+        cfg: ai.AiConfig
+        meta: engine.DatasetMeta
+        prompt: str
+        current_query: Option<engine.AggregateQuery>
+        active_filters: Vec<engine.FilterSpec>
+    }
+    Shutdown
+}
+
+/// Completion events returned from worker tasks back to the UI event loop.
+pub enum WorkerEvent {
+    ImportOk {
+        gen: u64
+        meta: engine.DatasetMeta
+        overview: engine.InstantOverview
+        chart: Option<engine.AggregateResult>
+        insights: Vec<ai.InsightItem>
+        table_page: Option<engine.RowPage>
+    }
+    ImportErr { gen: u64, path: str, message: str }
+    DatasetRemoved { dataset_id: str }
+    QueryOk {
+        gen: u64
+        chart: engine.AggregateResult
+        insights: Option<Vec<ai.InsightItem>>
+    }
+    QueryErr { gen: u64, message: str }
+    TableWindowOk { gen: u64, page: engine.RowPage }
+    TableWindowErr { gen: u64, message: str }
+    DrilldownOk { gen: u64, title: str, page: engine.RowPage }
+    DrilldownErr { gen: u64, message: str }
+    ExportDone { message: str, is_error: bool }
+    AiPlanned { gen: u64, answer: ai.PlannedAnswer }
+}
+
+/// Execute one database worker command against the exclusively owned `engine.Workspace`.
+/// Shared verbatim by the background `db_worker` task, synchronous unit tests, and `--screenshot`.
+pub fn process_db_cmd(
+    mut ws: engine.Workspace,
+    move cmd: WorkerCmd,
+) -> Option<WorkerEvent> needs { duckdb.Native, std.sys.Fs } {
+    match move cmd {
+        .ImportFile { gen, path } => {
+            let imp = try ws.import_file(path.clone(), engine.ImportSettings {})
+            match move imp {
+                .Err(e) => .Some(.ImportErr { gen, path, message: e.message })
+                .Ok(meta) => {
+                    let ov_res = try ws.build_instant_overview(meta.id.clone())
+                    let overview = match move ov_res {
+                        .Ok(ov) => move ov
+                        .Err(_) => engine.InstantOverview {
+                            query: engine.default_chart_query(meta.clone()),
+                            headline_insight: "${meta.row_count} rows across ${meta.columns.len()} columns loaded.",
+                            stats: [],
+                            follow_ups: [],
+                        }
+                    }
+                    let chart_res = try ws.aggregate(overview.query.clone())
+                    let chart_opt: Option<engine.AggregateResult> = match move chart_res {
+                        .Ok(ar) => .Some(move ar)
+                        .Err(_) => .None
+                    }
+                    let insights = ai.discover_insights(mut ws, meta.clone())
+                    let tbl_res = try ws.fetch_rows_filtered(meta.id.clone(), [], "", false, 0, 200)
+                    let table_opt: Option<engine.RowPage> = match move tbl_res {
+                        .Ok(pg) => .Some(move pg)
+                        .Err(_) => .None
+                    }
+                    .Some(.ImportOk {
+                        gen,
+                        meta,
+                        overview,
+                        chart: move chart_opt,
+                        insights: move insights,
+                        table_page: move table_opt,
+                    })
+                }
+            }
+        }
+        .RemoveDataset { dataset_id } => {
+            let _ = ws.remove_dataset(dataset_id.clone())
+            .Some(.DatasetRemoved { dataset_id })
+        }
+        .RunQuery { gen, query, need_insights } => {
+            let agg_res = try ws.aggregate(query.clone())
+            match move agg_res {
+                .Err(e) => .Some(.QueryErr { gen, message: e.message })
+                .Ok(chart) => {
+                    let ins_opt: Option<Vec<ai.InsightItem>> = if need_insights {
+                        if ws.find_dataset_idx(query.dataset_id) is .Some(di) {
+                            let m = ws.datasets[di].clone()
+                            .Some(ai.discover_insights(mut ws, m))
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                    .Some(.QueryOk { gen, chart, insights: move ins_opt })
+                }
+            }
+        }
+        .FetchTableWindow { gen, dataset_id, filters, sort_col, sort_desc, offset, limit } => {
+            let res = try ws.fetch_rows_filtered(dataset_id, filters, sort_col, sort_desc, offset, limit)
+            match move res {
+                .Ok(page) => .Some(.TableWindowOk { gen, page })
+                .Err(e) => .Some(.TableWindowErr { gen, message: e.message })
+            }
+        }
+        .Drilldown { gen, dataset_id, x_col, x_val, filters, title } => {
+            let res = try ws.drilldown_rows(dataset_id, x_col, x_val, filters, 0, 200)
+            match move res {
+                .Ok(page) => .Some(.DrilldownOk { gen, title, page })
+                .Err(e) => .Some(.DrilldownErr { gen, message: e.message })
+            }
+        }
+        .ExportChartSvg { path, chart, is_dark } => {
+            let svg = viz.render_chart_svg(chart, 1200, 660, is_dark)
+            let wres = try std.sys.write_text(path.clone(), svg)
+            match wres {
+                .Ok(_) => .Some(.ExportDone { message: "Exported ${short_filename(path)}", is_error: false })
+                .Err(e) => .Some(.ExportDone { message: "SVG export failed: ${e}", is_error: true })
+            }
+        }
+        .ExportChartPng { path, chart, is_dark } => {
+            let png_res = try viz.render_chart_png(chart, 1200, 660, is_dark)
+            match move png_res {
+                .Err(e) => .Some(.ExportDone { message: "PNG export failed: ${e.message}", is_error: true })
+                .Ok(bytes) => {
+                    let wres = try std.sys.Fs.write(path.clone(), bytes)
+                    match wres {
+                        .Ok(_) => .Some(.ExportDone { message: "Exported ${short_filename(path)}", is_error: false })
+                        .Err(e) => .Some(.ExportDone { message: "PNG save failed: ${e}", is_error: true })
+                    }
+                }
+            }
+        }
+        .ExportDatasetCsv { dataset_id, filters, path } => {
+            let res = try ws.write_csv(dataset_id, filters, path.clone())
+            match res {
+                .Ok(_) => .Some(.ExportDone { message: "Exported ${short_filename(path)}", is_error: false })
+                .Err(e) => .Some(.ExportDone { message: "CSV export failed: ${e.message}", is_error: true })
+            }
+        }
+        .Shutdown => .None
+    }
+}
+
+/// Execute one AI worker command via optional BYOK OpenAI Decisions/Responses routing.
+/// Never touches DuckDB; safely falls back to `ai.plan_lens_local` on any failure.
+pub fn process_ai_cmd(move cmd: AiCmd) -> Option<WorkerEvent> needs { net_curl.HttpClient } {
+    match move cmd {
+        .PlanOnline { gen, cfg, meta, prompt, current_query, active_filters } => {
+            let ans = ai.plan_lens_online(cfg, meta, prompt, current_query, active_filters)
+            .Some(.AiPlanned { gen, answer: move ans })
+        }
+        .Shutdown => .None
+    }
+}
+
+/// Long-lived DuckDB worker task loop. Opens and exclusively owns `engine.Workspace`
+/// on the worker thread so the UI/Metal thread never blocks on file imports or queries.
+pub fn run_db_worker(
+    spill_dir: str,
+    cmd_rx: std.sync.Channel<WorkerCmd>,
+    evt_tx: std.sync.Channel<WorkerEvent>,
+) needs { duckdb.Native, std.sys.Fs } {
+    let ws_res = try engine.Workspace.open("", spill_dir, 4)
+    let .Ok(ws) = move ws_res else { return }
+    defer ws.close()
+    loop {
+        let cmd_opt = try std.sync.Channel.recv<WorkerCmd>(cmd_rx)
+        let .Ok(cmd) = move cmd_opt else { break }
+        if cmd is .Shutdown { break }
+        if process_db_cmd(mut ws, move cmd) is .Some(ev) {
+            if std.sync.Channel.send<WorkerEvent>(evt_tx, move ev) is .Err(_) { break }
+        }
+    }
+}
+
+/// Long-lived AI/HTTP worker task loop. Runs independently from DuckDB so slow HTTPS requests
+/// never stall local chart interactions or virtual table scrolling.
+pub fn run_ai_worker(
+    cmd_rx: std.sync.Channel<AiCmd>,
+    evt_tx: std.sync.Channel<WorkerEvent>,
+) needs { net_curl.HttpClient } {
+    loop {
+        let cmd_opt = try std.sync.Channel.recv<AiCmd>(cmd_rx)
+        let .Ok(cmd) = move cmd_opt else { break }
+        if cmd is .Shutdown { break }
+        if process_ai_cmd(move cmd) is .Some(ev) {
+            if std.sync.Channel.send<WorkerEvent>(evt_tx, move ev) is .Err(_) { break }
+        }
+    }
+}
+
+priv fn short_filename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { return path.clone() }
+    parts[parts.len() - 1].clone()
+}

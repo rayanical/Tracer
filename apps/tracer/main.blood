@@ -1,8 +1,6 @@
 namespace tracer
 
-/// Run headless benchmark mode (`tracer --bench <csv_path> <name>` or `tracer --bench-startup`).
-/// Measures exact cold startup, CSV ingestion + profiling, cold/warm DuckDB aggregation,
-/// checksum parity, and process peak RSS for apples-to-apples comparison against legacy Analytico.
+/// Headless benchmark CLI (`tracer --bench <csv_path> <name>` or `tracer --bench-startup`).
 priv fn run_bench_cli(args: [str]) -> u8 needs { duckdb.Native, std.sys.Host } {
     if args[0] == "--bench-startup" {
         let t0 = std.sys.Clock.now()
@@ -81,7 +79,7 @@ priv fn run_bench_cli(args: [str]) -> u8 needs { duckdb.Native, std.sys.Host } {
 
     let checksum = 0.0
     for pt in cold_res.points {
-        if pt.values.len() > 0 { checksum += pt.values[0] }
+        if !pt.values.is_empty() { checksum += pt.values[0] }
     }
     let rss_mib = duckdb.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)
     let json = "{\"dataset\":\"${name}\",\"rows\":${meta.row_count},\"columns\":${meta.columns.len()},\"ingest_ms\":${ingest_ms},\"query_cold_ms\":${cold_ms},\"query_warm_ms\":${warm_avg_ms},\"peak_rss_mib\":${rss_mib},\"chart_points\":${cold_res.points.len()},\"checksum\":${checksum}}\n"
@@ -89,37 +87,407 @@ priv fn run_bench_cli(args: [str]) -> u8 needs { duckdb.Native, std.sys.Host } {
     0u8
 }
 
-priv fn run_desktop_loop(mut ws: engine.Workspace, args: [str]) -> u8 needs {
+/// Offscreen Metal screenshot & frame latency profiler (`tracer --screenshot <out_dir>`).
+/// Renders real Retina Metal PNGs without touching macOS Keychain or making live API calls.
+priv fn run_screenshot_cli(out_dir: str) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
-    std.sys.Process,
     std.sys.Clock,
-    std.tasks.Tasks,
+    std.sys.Stdio,
     duckdb.Native,
-    sql.Db,
-    net_curl.HttpClient,
     ui.WindowHost,
     ui.desktop.Host,
     ui.desktop.CredentialHost,
 } {
-    let _ = try engine.init_workspace_schema()
-    let state = AppState {}
-    hydrate_keychain(mut state)
-
-    // Auto-load CLI file arg, restore saved local workspace, or load bundled Gapminder demo
-    if args.len() >= 2 && args[0] == "--open" {
-        load_dataset_into_state(mut ws, mut state, args[1])
-    } else {
-        let restored = restore_workspace_from_db(mut ws, mut state)
-        if !restored {
-            let demo = resolve_gapminder_path()
-            if std.sys.Fs.exists(demo) ?? false {
-                load_dataset_into_state(mut ws, mut state, demo)
-            }
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let ws = engine.Workspace.open("", "", 4) catch {
+        e => {
+            std.sys.Stdio.eprintln("DuckDB open failed: ${e.message}")
+            return 1u8
         }
     }
+    defer ws.close()
 
-    // Launch native Metal GPU desktop window via Blood's `ui.app.Runner`
+    let w_pt: f32 = 1320.0
+    let h_pt: f32 = 840.0
+    let sh = ui.Window.open(w_pt, h_pt, "Tracer", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("Failed to open headless Metal window")
+        return 2u8
+    }
+    defer sh.close()
+
+    let s = AppState { dark_mode: true, sidebar_open: true }
+    let ok = true
+
+    // 1. Empty dark Obsidian Optics drop canvas
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/empty-dark.png", "empty-dark") && ok
+
+    // 2. Onboarding modal (dark)
+    s.onboarding_open = true
+    s.bump_rev()
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/onboarding-dark.png", "onboarding-dark") && ok
+    s.onboarding_open = false
+
+    // Load bundled Gapminder dataset synchronously via worker command handler
+    enqueue_import(mut s, resolve_gapminder_path())
+    flush_db_sync(mut ws, mut s)
+    s.toast_msg = ""
+    s.bump_rev()
+
+    // 3. Explore hero chart view (dark)
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/explore-dark.png", "explore-dark") && ok
+
+    // 4. Explore hero chart view (light)
+    s.dark_mode = false
+    s.bump_rev()
+    ok = capture_shot(mut sh, s, w_pt, h_pt, false, "${out_dir}/explore-light.png", "explore-light") && ok
+
+    // 5. Virtualized Table view (dark)
+    s.dark_mode = true
+    s.view_mode = .Table
+    s.bump_rev()
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/table-dark.png", "table-dark") && ok
+
+    // 6. Drilldown bottom drawer over matching rows (dark)
+    s.view_mode = .Chart
+    let cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut s, .InspectPointRows { col: "continent", value: "Europe" }, mut cmds)
+    flush_db_sync(mut ws, mut s)
+    s.bump_rev()
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/drilldown-dark.png", "drilldown-dark") && ok
+
+    // 7. Bar chart with hover tooltip (dark) — compute real bar 0 anchor from plot layout
+    handle_msg(mut s, .CloseDrilldown, mut cmds)
+    handle_msg(mut s, .SetXAxis("continent"), mut cmds)
+    handle_msg(mut s, .SetYAxis("life_exp"), mut cmds)
+    handle_msg(mut s, .SetAggregation(.Mean), mut cmds)
+    handle_msg(mut s, .SetChartType(.Bar), mut cmds)
+    flush_db_sync(mut ws, mut s)
+    s.tabs[0].lens_caption = ""
+    let bar_ax: f32 = 160.0
+    let bar_ay: f32 = 160.0
+    if s.active_chart() is .Some(bch) {
+        let bpf = viz.compute_plot_frame(bch, 1006.0, 456.0)
+        let bars = viz.compute_bars(bch, bpf)
+        if !bars.is_empty() {
+            bar_ax = bars[0].x + bars[0].w * 0.5
+            bar_ay = bars[0].y
+        }
+    }
+    s.hover_point = .Some(0u64)
+    s.hover_anchor_x = bar_ax
+    s.hover_anchor_y = bar_ay
+    s.bump_rev()
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/bar-dark.png", "bar-dark") && ok
+
+    // 8. Frosted click-on-bar action popover (dark)
+    s.hover_point = .None
+    handle_msg(mut s, .ChartClickPoint { idx: 0u64, anchor_x: bar_ax, anchor_y: bar_ay }, mut cmds)
+    s.bump_rev()
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/popover-dark.png", "popover-dark") && ok
+    handle_msg(mut s, .ClosePopover, mut cmds)
+
+    // 9. Multi-series Area chart comparing continents over year (dark)
+    handle_msg(mut s, .SetXAxis("year"), mut cmds)
+    handle_msg(mut s, .SetYAxis("life_exp"), mut cmds)
+    handle_msg(mut s, .SetAggregation(.Mean), mut cmds)
+    handle_msg(mut s, .SetCompareBy("continent"), mut cmds)
+    handle_msg(mut s, .SetChartType(.Area), mut cmds)
+    flush_db_sync(mut ws, mut s)
+    s.hover_point = .None
+    s.bump_rev()
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/area-dark.png", "area-dark") && ok
+
+    // 10. Compact Settings modal (Cmd+,) with Gemini Decisions 2 selected (dark)
+    s.settings_open = true
+    s.ai_config.provider = .Gemini
+    s.bump_rev()
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/settings-dark.png", "settings-dark") && ok
+    s.settings_open = false
+
+    // 11. Multi-tab vertical sidebar with 2 distinct datasets open (gapminder.csv + sales_q4.csv)
+    let tmp_dir = "/tmp/tracer-profile"
+    let _ = try std.sys.Fs.make_dir_all(tmp_dir)
+    let sales_path = "${tmp_dir}/sales_q4.csv"
+    let sales_csv = "month,region,channel,revenue,orders\nOct,North America,Web,142500,412\nOct,Europe,Retail,98400,289\nOct,Asia,Web,116200,350\nNov,North America,Web,184900,520\nNov,Europe,Retail,112300,331\nNov,Asia,Web,139800,404\nDec,North America,Web,231400,645\nDec,Europe,Retail,148600,418\nDec,Asia,Web,172900,489\n"
+    let _ = try std.sys.write_text(sales_path.clone(), sales_csv)
+    enqueue_import(mut s, sales_path)
+    flush_db_sync(mut ws, mut s)
+    s.toast_msg = ""
+    s.bump_rev()
+    ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/multi-tab-dark.png", "multi-tab-dark") && ok
+
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn capture_shot(
+    mut sh: ui.Window,
+    s: AppState,
+    w_pt: f32,
+    h_pt: f32,
+    is_dark: bool,
+    path: str,
+    label: str,
+) -> bool needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let theme: ui.tokens.Theme = if is_dark { .Dark } else { .Light }
+    let _ = sh.set_theme(theme)
+    let scene = ui.Scene.open<Msg>(1024u64, w_pt, h_pt)
+    scene.prefer(.Instant)
+
+    let t0 = std.sys.Clock.now()
+    let kind = scene.step_host_text_with(s, mut sh, sh.host_text(), draw_app)
+    let t1 = std.sys.Clock.now()
+    let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), kind, false)
+    let t2 = std.sys.Clock.now()
+    let saved = sh.screenshot(path)
+    let t3 = std.sys.Clock.now()
+
+    let step_ms = (t1 - t0).to_f64() / 1_000_000.0
+    let render_ms = (t2 - t1).to_f64() / 1_000_000.0
+    let save_ms = (t3 - t2).to_f64() / 1_000_000.0
+    let nodes = scene.slab.v.node_count()
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+        "{\"shot\":\"${label}\",\"saved\":${saved},\"nodes\":${nodes},\"step_ms\":${step_ms},\"render_ms\":${render_ms},\"save_ms\":${save_ms},\"path\":\"${path}\"}\n"
+    ))
+    saved
+}
+
+/// Generate synthetic profiling CSVs in `/tmp/tracer-profile/` via DuckDB COPY.
+priv fn generate_profile_fixtures(dir: str) -> bool needs { duckdb.Native, std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let db = duckdb.Database.open(duckdb.OpenConfig { memory_limit: "256MB", threads: 4 }) catch {
+        _ => return false
+    }
+    defer db.close()
+
+    let sql_10k = "COPY (SELECT i AS id, DATE '2024-01-01' + CAST(i % 365 AS INTEGER) AS date, CASE i % 5 WHEN 0 THEN 'North' WHEN 1 THEN 'South' WHEN 2 THEN 'East' WHEN 3 THEN 'West' ELSE 'Central' END AS region, CASE i % 4 WHEN 0 THEN 'Compute' WHEN 1 THEN 'Storage' WHEN 2 THEN 'Network' ELSE 'Analytics' END AS category, ROUND(50.0 + ((i * 73) % 1000) * 1.37, 2) AS revenue, 1 + (i % 40) AS units, ROUND(0.12 + ((i * 19) % 50) * 0.01, 2) AS margin FROM range(10000) t(i)) TO '${dir}/synth_10k.csv' (HEADER)"
+    let sql_100k = "COPY (SELECT i AS id, DATE '2024-01-01' + CAST(i % 365 AS INTEGER) AS date, CASE i % 5 WHEN 0 THEN 'North' WHEN 1 THEN 'South' WHEN 2 THEN 'East' WHEN 3 THEN 'West' ELSE 'Central' END AS region, CASE i % 4 WHEN 0 THEN 'Compute' WHEN 1 THEN 'Storage' WHEN 2 THEN 'Network' ELSE 'Analytics' END AS category, ROUND(50.0 + ((i * 73) % 1000) * 1.37, 2) AS revenue, 1 + (i % 40) AS units, ROUND(0.12 + ((i * 19) % 50) * 0.01, 2) AS margin FROM range(100000) t(i)) TO '${dir}/synth_100k.csv' (HEADER)"
+    let sql_1m = "COPY (SELECT i AS id, DATE '2024-01-01' + CAST(i % 365 AS INTEGER) AS date, CASE i % 5 WHEN 0 THEN 'North' WHEN 1 THEN 'South' WHEN 2 THEN 'East' WHEN 3 THEN 'West' ELSE 'Central' END AS region, CASE i % 4 WHEN 0 THEN 'Compute' WHEN 1 THEN 'Storage' WHEN 2 THEN 'Network' ELSE 'Analytics' END AS category, ROUND(50.0 + ((i * 73) % 1000) * 1.37, 2) AS revenue, 1 + (i % 40) AS units, ROUND(0.12 + ((i * 19) % 50) * 0.01, 2) AS margin FROM range(1000000) t(i)) TO '${dir}/synth_1m.csv' (HEADER)"
+
+    let wide_cols = std.bytes.Bytes.with_capacity(1024)
+    wide_cols.push_str("i AS id, DATE '2024-01-01' + CAST(i % 180 AS INTEGER) AS date, CASE i % 4 WHEN 0 THEN 'Enterprise' WHEN 1 THEN 'Growth' WHEN 2 THEN 'Starter' ELSE 'Trial' END AS segment")
+    for c in 1..=37u64 {
+        let num = if c < 10u64 { "0${c}" } else { "${c}" }
+        wide_cols.push_str(", ((i * ${c + 7u64}) % 500) * 1.25 AS c${num}")
+    }
+    let wide_select = wide_cols.to_str() ?? ""
+    let sql_wide = "COPY (SELECT ${wide_select} FROM range(10000) t(i)) TO '${dir}/synth_wide40.csv' (HEADER)"
+
+    db.exec(sql_10k) catch { _ => return false }
+    db.exec(sql_100k) catch { _ => return false }
+    db.exec(sql_1m) catch { _ => return false }
+    db.exec(sql_wide) catch { _ => return false }
+    true
+}
+
+priv fn ns_to_ms(dt: u64) -> f64 {
+    dt.to_f64() / 1_000_000.0
+}
+
+priv fn profile_dataset(
+    mut sh: ui.Window,
+    w_pt: f32,
+    h_pt: f32,
+    label: str,
+    path: str,
+    test_switch_and_scroll: bool,
+) -> bool needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    duckdb.Native,
+    ui.WindowHost,
+    ui.desktop.Host,
+    ui.desktop.CredentialHost,
+} {
+    let ws = engine.Workspace.open("", "", 4) catch { _ => return false }
+    defer ws.close()
+    let s = AppState { dark_mode: true, sidebar_open: true }
+    let cmds = ui.Cmds.new<Msg>()
+    let scene = ui.Scene.open<Msg>(1024u64, w_pt, h_pt)
+    scene.prefer(.Instant)
+
+    let t0 = std.sys.Clock.now()
+    let meta = ws.import_file(path, engine.ImportSettings {}) catch {
+        e => {
+            std.sys.Stdio.eprintln("profile import failed (${label}): ${e.message}")
+            return false
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let ov = ws.build_instant_overview(meta.id.clone()) catch { _ => return false }
+    let t2 = std.sys.Clock.now()
+    let ch = ws.aggregate(ov.query.clone()) catch { _ => return false }
+    let t3 = std.sys.Clock.now()
+    let insights = ai.discover_insights(mut ws, meta.clone())
+    let tbl = ws.fetch_rows_filtered(meta.id.clone(), [], "", false, 0u64, TABLE_BLOCK_SIZE) catch { _ => return false }
+    let t4 = std.sys.Clock.now()
+
+    apply_worker_event(mut s, .ImportOk {
+        gen: 1u64,
+        meta: meta.clone(),
+        overview: ov,
+        chart: .Some(move ch),
+        insights: move insights,
+        table_page: .Some(move tbl),
+    })
+    s.toast_msg = ""
+    s.bump_rev()
+    let fk = scene.step_host_text_with(s, mut sh, sh.host_text(), draw_app)
+    let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), fk, false)
+    let t5 = std.sys.Clock.now()
+
+    let rss_mib = duckdb.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+        "{\"phase\":\"drop_to_first_insight\",\"dataset\":\"${label}\",\"rows\":${meta.row_count},\"cols\":${meta.columns.len()},\"import_ms\":${ns_to_ms(t1 - t0)},\"overview_ms\":${ns_to_ms(t2 - t1)},\"aggregate_ms\":${ns_to_ms(t3 - t2)},\"insights_tbl_ms\":${ns_to_ms(t4 - t3)},\"first_metal_ms\":${ns_to_ms(t5 - t4)},\"total_ms\":${ns_to_ms(t5 - t0)},\"peak_rss_mib\":${rss_mib}}\n"
+    ))
+
+    if test_switch_and_scroll {
+        // Cached chart-type switch (Area)
+        let ts0 = std.sys.Clock.now()
+        handle_msg(mut s, .SetChartType(.Area), mut cmds)
+        flush_db_sync(mut ws, mut s)
+        let sk = scene.step_host_text_with(s, mut sh, sh.host_text(), draw_app)
+        let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), sk, false)
+        let ts1 = std.sys.Clock.now()
+
+        // Filter toggle (region = 'North')
+        let tf0 = std.sys.Clock.now()
+        handle_msg(mut s, .FilterToPoint { col: "region", value: "North" }, mut cmds)
+        flush_db_sync(mut ws, mut s)
+        let fk2 = scene.step_host_text_with(s, mut sh, sh.host_text(), draw_app)
+        let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), fk2, false)
+        let tf1 = std.sys.Clock.now()
+
+        // Clear filter before scroll test
+        handle_msg(mut s, .ClearFilters, mut cmds)
+        flush_db_sync(mut ws, mut s)
+
+        // Hover deduplication proof: 100 simulated mouse-move events on same bar (0)
+        s.hover_point = .None
+        let rev_before = s.ui_rev
+        for hi in 0..100u64 {
+            handle_msg(mut s, .ChartHover { idx: .Some(0u64), anchor_x: 150.0 + (hi % 10u64).to_f32(), anchor_y: 120.0 }, mut cmds)
+        }
+        let rev_after = s.ui_rev
+        let rev_delta = rev_after - rev_before
+
+        // Virtualized VList scroll jump to mid-table
+        handle_msg(mut s, .SetViewMode(.Table), mut cmds)
+        let target_row: u64 = if meta.row_count > 500_000u64 { 500_000u64 } else { meta.row_count / 2u64 }
+        let tv0 = std.sys.Clock.now()
+        handle_msg(mut s, .TableScrollToRow(target_row), mut cmds)
+        flush_db_sync(mut ws, mut s)
+        let vk = scene.step_host_text_with(s, mut sh, sh.host_text(), draw_app)
+        let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), vk, false)
+        let tv1 = std.sys.Clock.now()
+
+        let rss2 = duckdb.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+            "{\"phase\":\"interaction\",\"dataset\":\"${label}\",\"chart_switch_ms\":${ns_to_ms(ts1 - ts0)},\"filter_toggle_ms\":${ns_to_ms(tf1 - tf0)},\"hover_100_rev_delta\":${rev_delta},\"scroll_row\":${target_row},\"vlist_scroll_ms\":${ns_to_ms(tv1 - tv0)},\"row_loaded\":${s.table_cache.row_at(target_row) is .Some(_)},\"peak_rss_mib\":${rss2}}\n"
+        ))
+    }
+    true
+}
+
+/// Perceived-responsiveness profiler (`tracer --profile`).
+priv fn run_profile_cli() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    duckdb.Native,
+    ui.WindowHost,
+    ui.desktop.Host,
+    ui.desktop.CredentialHost,
+} {
+    let dir = "/tmp/tracer-profile"
+    if !generate_profile_fixtures(dir) {
+        std.sys.Stdio.eprintln("Failed to generate synthetic CSV fixtures in ${dir}")
+        return 1u8
+    }
+
+    let w_pt: f32 = 1320.0
+    let h_pt: f32 = 840.0
+    let tc0 = std.sys.Clock.now()
+    let sh = ui.Window.open(w_pt, h_pt, "Tracer", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("Failed to open headless Metal window")
+        return 2u8
+    }
+    defer sh.close()
+    let cold_scene = ui.Scene.open<Msg>(1024u64, w_pt, h_pt)
+    cold_scene.prefer(.Instant)
+    let empty_state = AppState { dark_mode: true, sidebar_open: true }
+    let ck = cold_scene.step_host_text_with(empty_state, mut sh, sh.host_text(), draw_app)
+    let _ = sh.flush_offscreen(cold_scene.slab.v.decl.bytes.view_of(), ck, false)
+    let tc1 = std.sys.Clock.now()
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+        "{\"phase\":\"cold_metal_first_frame\",\"total_ms\":${ns_to_ms(tc1 - tc0)},\"peak_rss_mib\":${duckdb.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)}}\n"
+    ))
+
+    let ok = true
+    ok = profile_dataset(mut sh, w_pt, h_pt, "gapminder", resolve_gapminder_path(), false) && ok
+    ok = profile_dataset(mut sh, w_pt, h_pt, "10k", "${dir}/synth_10k.csv", false) && ok
+    ok = profile_dataset(mut sh, w_pt, h_pt, "100k", "${dir}/synth_100k.csv", true) && ok
+    ok = profile_dataset(mut sh, w_pt, h_pt, "1m", "${dir}/synth_1m.csv", true) && ok
+    ok = profile_dataset(mut sh, w_pt, h_pt, "wide40", "${dir}/synth_wide40.csv", false) && ok
+    if ok { 0u8 } else { 1u8 }
+}
+
+/// Interactive desktop Metal loop with dual background workers and native macOS drag-and-drop.
+priv fn run_desktop_loop(
+    db_tx: std.sync.Channel<WorkerCmd>,
+    ai_tx: std.sync.Channel<AiCmd>,
+    evt_rx: std.sync.Channel<WorkerEvent>,
+    args: [str],
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    macos_drop.DropNative,
+    ui.WindowHost,
+    ui.desktop.Host,
+    ui.desktop.CredentialHost,
+} {
+    let prefs = load_prefs()
+    let state = AppState {
+        prefs,
+        dark_mode: prefs.dark_mode,
+        now_ns: std.sys.Clock.now(),
+    }
+
+    // Hydrate saved API key from macOS Keychain (never logs or overwrites existing key!)
+    hydrate_keychain(mut state)
+
+    let force_onboarding = false
+    let open_paths: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--show-onboarding" {
+            force_onboarding = true
+        } else if args[i] == "--open" && i + 1u64 < args.len() {
+            open_paths.push(args[i + 1u64].clone())
+            i += 1u64
+        }
+        i += 1u64
+    }
+
+    if force_onboarding || (!state.has_any_api_key() && !state.prefs.onboarding_dismissed) {
+        state.onboarding_open = true
+    }
+
+    for p in open_paths {
+        enqueue_import(mut state, p)
+    }
+    flush_to_channels(mut state, db_tx, ai_tx)
+
+    // Install native macOS drag-and-drop & Finder "Open With" hook (returns non-blocking wake fd)
+    let drop_fd = macos_drop.install_drop_hook()
+    defer macos_drop.shutdown_drop_hook()
+
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let opened = false
@@ -128,19 +496,39 @@ priv fn run_desktop_loop(mut ws: engine.Workspace, args: [str]) -> u8 needs {
 
     while !r.should_exit() {
         clean = false
+        state.now_ns = std.sys.Clock.now()
+        // Auto-expire transient toast when deadline passed
+        if !state.toast_msg.is_empty() && state.toast_until_ns > 0u64 && state.now_ns >= state.toast_until_ns {
+            state.toast_msg = ""
+            state.toast_until_ns = 0u64
+            state.bump_rev()
+        }
+        // Drain any completed background worker events immediately
+        let _ = drain_worker_events(mut state, evt_rx)
+
         r.sh.clear()
         let th: ui.tokens.Theme = if state.dark_mode { .Dark } else { .Light }
         r.sh.window_with(
             ui.app.MAIN,
-            "Tracer — Local-First AI Analytics",
+            "Tracer",
             ui.app.WindowSpec {
                 kind: .Standard {
                     initial_size: ui.app.Size.new(1320.0, 840.0),
-                    min: .Some(ui.app.Size.new(960.0, 640.0)),
+                    min: .Some(ui.app.Size.new(900.0, 600.0)),
                 },
                 theme: th,
             },
         )
+        if drop_fd >= 0i32 {
+            r.sh.fd(drop_fd, .PollDrop)
+        }
+        if state.has_pending_work() {
+            r.sh.every("worker_poll", std.time.millis(8), .PollWorkers)
+        }
+        if !state.toast_msg.is_empty() && state.toast_until_ns > 0u64 {
+            r.sh.at("toast_clear", state.toast_until_ns, .DismissToast)
+        }
+
         r.reconcile_windows()
         if !opened {
             if !r.is_open(ui.app.MAIN) {
@@ -174,7 +562,29 @@ priv fn run_desktop_loop(mut ws: engine.Workspace, args: [str]) -> u8 needs {
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
-                    handle_msg(mut ws, mut state, move msg, mut sink)
+                    state.now_ns = std.sys.Clock.now()
+                    match move msg {
+                        .PollWorkers => {
+                            let _ = drain_worker_events(mut state, evt_rx)
+                        }
+                        .PollDrop => {
+                            loop {
+                                let dropped = macos_drop.poll_dropped_path()
+                                let .Some(p) = dropped else { break }
+                                enqueue_import(mut state, p)
+                            }
+                            let dragging = macos_drop.is_dragging_over()
+                            if dragging != state.is_dragging_file {
+                                state.is_dragging_file = dragging
+                                state.bump_rev()
+                            }
+                            flush_to_channels(mut state, db_tx, ai_tx)
+                        }
+                        other => {
+                            handle_msg(mut state, move other, mut sink)
+                            flush_to_channels(mut state, db_tx, ai_tx)
+                        }
+                    }
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { .. } => {
@@ -195,6 +605,7 @@ pub fn main() -> u8 {
         duckdb.Native,
         net_curl.CurlNative,
         net_curl.Live,
+        macos_drop.DropNative,
         ui.WindowHost,
         ui.desktop.DesktopSys,
         ui.desktop.Host.Live,
@@ -202,45 +613,54 @@ pub fn main() -> u8 {
         ui.desktop.CredentialHost.Live,
     } {
         let args = std.os.args()
-        if args.len() > 0 {
+        if args.len() > 0u64 {
             if args[0] == "--version" {
                 let ver = duckdb.library_version()
-                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Tracer 1.0.0 (Blood Native + Blood UI + DuckDB ${ver})\n"))
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("Tracer 2.0.0 (Obsidian Optics · Blood Native + DuckDB ${ver})\n"))
                 return 0u8
             }
             if args[0] == "--bench" || args[0] == "--bench-startup" {
                 return run_bench_cli(args)
             }
-        }
-
-        // Prepare persistent local workspace directory (~/.tracer) for SQLite metadata & DuckDB
-        let home = std.os.env("HOME") catch { _ => "" }
-        let ws_dir = if !home.is_empty() { "${home}/.tracer" } else { "" }
-        if !ws_dir.is_empty() {
-            let _ = try std.sys.Fs.make_dir_all(ws_dir)
-        }
-        let sqlite_path = if !ws_dir.is_empty() { "${ws_dir}/workspace.sqlite" } else { "" }
-        let duck_spill = if !ws_dir.is_empty() { "${ws_dir}/spill" } else { "" }
-
-        // Open embedded local DuckDB analytical workspace
-        let ws = engine.Workspace.open("", duck_spill, 4) catch {
-            e => {
-                std.sys.Stdio.eprintln("Failed to open DuckDB: ${e.message}")
-                return 1u8
+            if args[0] == "--screenshot" {
+                let out_dir = if args.len() >= 2u64 { args[1] } else { "/tmp/tracer-shots" }
+                return run_screenshot_cli(out_dir)
+            }
+            if args[0] == "--profile" {
+                return run_profile_cli()
             }
         }
-        defer ws.close()
 
-        if !sqlite_path.is_empty() {
-            let db_res = try {
-                provide { sql.sqlite.Open(sqlite_path, sql.sqlite.OpenOptions {}) } {
-                    run_desktop_loop(mut ws, args)
-                }
-            }
-            if db_res is .Ok(code) { return code }
+        let ws_dir = tracer_home_dir()
+        let duck_spill = if !ws_dir.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all("${ws_dir}/spill")
+            "${ws_dir}/spill"
+        } else {
+            ""
         }
-        provide { sql.sqlite.Memory } {
-            run_desktop_loop(mut ws, args)
-        } catch { _ => 1u8 }
+
+        // Dual independent background workers over pure-Blood channels (zero DuckDB mutexes,
+        // zero UI stalls during 1M-row imports or slow HTTPS requests).
+        let db_ch = std.sync.Channel.new<WorkerCmd>(0u64)
+        let ai_ch = std.sync.Channel.new<AiCmd>(0u64)
+        let evt_ch = std.sync.Channel.new<WorkerEvent>(0u64)
+        let exit_code: u8 = 0u8
+
+        scope {
+            let db_task = fork { run_db_worker(duck_spill, db_ch, evt_ch) }
+            let ai_task = fork { run_ai_worker(ai_ch, evt_ch) }
+            exit_code = run_desktop_loop(db_ch, ai_ch, evt_ch, args)
+            let _ = std.sync.Channel.try_send<WorkerCmd>(db_ch, .Shutdown)
+            let _ = std.sync.Channel.try_send<AiCmd>(ai_ch, .Shutdown)
+            std.sync.Channel.close<WorkerCmd>(db_ch)
+            std.sync.Channel.close<AiCmd>(ai_ch)
+            std.sync.Channel.close<WorkerEvent>(evt_ch)
+            let _ = std.tasks.Task.join(move db_task)
+            let _ = std.tasks.Task.join(move ai_task)
+        }
+        std.sync.Channel.release<WorkerCmd>(move db_ch)
+        std.sync.Channel.release<AiCmd>(move ai_ch)
+        std.sync.Channel.release<WorkerEvent>(move evt_ch)
+        exit_code
     }
 }

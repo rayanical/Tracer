@@ -1,20 +1,42 @@
 namespace ai
 
 @derive(Copy, Eq, Show, std.Json)
+pub enum AiProvider {
+    Gemini
+    OpenAI
+}
+
+@derive(Copy, Eq, Show, std.Json)
 pub enum ModelTier {
     Luna    // gpt-6-luna: $0.10/1M in, $0.50/1M out ($0.00 out on Decisions API)
-    Sol     // gpt-6-sol:  $2.00/1M in, $10.00/1M out (balanced reasoning & agents)
+    Sol     // gpt-6-sol:  $2.00/1M in, $10.00/1M out (balanced reasoning & captions)
     Astra   // gpt-6-astra: $10.00/1M in, $50.00/1M out (flagship deep reasoning)
 }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum IntentKind {
-    ChartQuery
-    DashboardBuild
-    StatisticalExperiment
-    DataCleaning
-    Explanation
-    MultiDatasetJoin
+    UpdateView
+    FilterData
+    CompareGroups
+    ShowTable
+    ShowChart
+    ResetView
+    ExplainView
+}
+
+/// Actionable mutation applied directly to the active dataset lens.
+@derive(std.Json)
+pub enum ViewCommand {
+    SetQuery(engine.AggregateQuery)
+    AddFilter(engine.FilterSpec)
+    RemoveFilter(str)
+    ClearFilters
+    SetChartType(engine.ChartType)
+    SetSort { by: engine.SortBy, desc: bool }
+    SetLimit(u64)
+    SwitchViewMode(bool)   // true = Table, false = Chart
+    ResetAll
+    ExplainOnly
 }
 
 @derive(Eq, Show)
@@ -24,15 +46,26 @@ pub struct AiError {
 
 @derive(std.Json)
 pub struct AiConfig {
+    pub provider: AiProvider = .Gemini
     pub enabled: bool = false
+    pub gemini_api_key: str = ""
+    pub gemini_base_url: str = "https://generativelanguage.googleapis.com"
+    pub gemini_decisions_model: str = "gemini-decision-2"
     pub api_key: str = ""
     pub base_url: str = "https://api.openai.com"
     pub decisions_model: str = "gpt-6-luna"
     pub responses_tier: ModelTier = .Sol
     pub timeout_ms: u64 = 15000
-    pub share_training_data: bool = false  // Always false unless user explicitly opts in
+    pub share_training_data: bool = false
     pub send_sample_rows: bool = false
     pub max_sample_rows: u64 = 5
+}
+
+pub fn AiConfig.has_active_key(cfg: AiConfig) -> bool {
+    match cfg.provider {
+        .Gemini => !cfg.gemini_api_key.is_empty()
+        .OpenAI => !cfg.api_key.is_empty()
+    }
 }
 
 @derive(std.Json)
@@ -47,44 +80,24 @@ pub struct PayloadAuditEntry {
 }
 
 @derive(std.Json)
-pub struct ConversationTurn {
-    pub role: str       // "user" | "assistant"
-    pub text: str
-    pub query_summary: str = ""
-}
-
-@derive(std.Json)
 pub struct InsightItem {
     pub title: str
-    pub category: str   // "anomaly" | "trend" | "correlation" | "concentration" | "quality"
+    pub category: str   // "concentration" | "trend" | "quality" | "anomaly"
     pub severity: str   // "high" | "medium" | "info"
     pub detail: str
-    pub citation: str   // exact DuckDB operation / column / row count
+    pub citation: str
     pub suggested_query: Option<engine.AggregateQuery> = .None
 }
 
 @derive(std.Json)
 pub struct PlannedAnswer {
-    pub tool: str = ""
-    pub kind: str       // "chart" | "clarification" | "experiment" | "dashboard"
-    pub backend: str    // "decisions" | "responses" | "local"
-    pub intent: IntentKind = .ChartQuery
+    pub intent: IntentKind = .UpdateView
+    pub command: ViewCommand = .ExplainOnly
     pub query: Option<engine.AggregateQuery> = .None
-    pub clarification: str = ""
-    pub explanation: str = ""
-    pub assumptions: Vec<str> = []
+    pub caption: str = ""
     pub follow_ups: Vec<str> = []
+    pub backend: str = "local"   // "local" | "gemini-decision-2" | "decisions" | "responses"
     pub audit: Option<PayloadAuditEntry> = .None
-}
-
-@derive(std.Json)
-pub struct RoleProposal {
-    pub column_key: str
-    pub proposed_role: engine.SemanticRole
-    pub confidence: f64
-    pub choice_prob: f64
-    pub accepted: bool
-    pub reason: str = ""
 }
 
 pub fn model_id(tier: ModelTier) -> str {
@@ -125,12 +138,12 @@ pub fn to_lower_ascii(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(bytes.len())
     for i in 0..bytes.len() {
         let b = bytes[i]
-        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
     }
     out.to_str() ?? s.clone()
 }
 
-/// Build minimal, transparent schema snapshot JSON (never sends full raw dataset!).
+/// Build minimal, transparent schema snapshot JSON (never sends full raw dataset).
 pub fn build_bounded_schema_json(meta: engine.DatasetMeta, send_samples: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(2048)
     out.push_str("{\"dataset\":\"")

@@ -1,7 +1,52 @@
 namespace viz
 
-test "chart geometry, hit-testing, and dashboard grid auto-placement" {
-    let res = engine.AggregateResult {
+test "nice tick scaling produces clean 1-2-5 boundaries" {
+    let t1 = compute_nice_ticks(0.0, 74.3, 5)
+    assert t1.len() >= 4
+    assert t1[0] == 0.0
+    assert t1[1] == 20.0
+    assert t1[t1.len() - 1] >= 74.3
+    assert t1[t1.len() - 1] == 80.0
+
+    let t2 = compute_nice_ticks(-12.0, 38.0, 5)
+    assert t2[0] <= -12.0
+    assert t2[t2.len() - 1] >= 38.0
+    assert t2[1] - t2[0] == 10.0 || t2[1] - t2[0] == 20.0
+}
+
+test "Obsidian Optics palette tokens and WCAG contrast" {
+    let dark = Palette.dark()
+    assert dark.bg_base.hex() == "#0b0c0e"
+    assert dark.bg_surface.hex() == "#121417"
+    assert dark.bg_sunken.hex() == "#0e0f12"
+    assert dark.bg_elevated.hex() == "#181a1f"
+    assert dark.bg_selected.hex() == "#23262e"
+    assert dark.border.hex() == "#22252c"
+    assert dark.accent.hex() == "#ff3b30"
+    assert dark.accent_bright.hex() == "#ff6257"
+    assert dark.accent_warm.hex() == "#ff8a4c"
+    assert dark.accent_ruby.hex() == "#b81d24"
+    assert dark.accent_soft.a == 30u8
+    assert contrast_ratio(dark.text_primary, dark.bg_base) >= 12.0
+    assert contrast_ratio(dark.text_muted, dark.bg_base) >= 5.0
+
+    let light = Palette.light()
+    assert light.bg_sunken.hex() == "#f5f5f7"
+    assert light.bg_base.hex() == "#ffffff"
+    assert light.bg_elevated.hex() == "#f0f1f4"
+    assert light.border.hex() == "#e4e5e9"
+    assert light.accent.hex() == "#d92b22"
+    assert light.accent_ruby.hex() == "#991b1b"
+    assert contrast_ratio(light.text_primary, light.bg_base) >= 12.0
+    assert contrast_ratio(light.text_muted, light.bg_base) >= 4.5
+
+    assert series_color(0, true).hex() == "#ff3b30"
+    assert series_color(1, true).hex() == "#7c8da6"
+    assert series_color(0, false).hex() == "#d92b22"
+}
+
+test "anchor hit-testing works for bar, line, and pie charts" {
+    let bar_res = engine.AggregateResult {
         dataset_id: "ds_1",
         title: "Revenue by Region",
         chart_type: .Bar,
@@ -12,32 +57,58 @@ test "chart geometry, hit-testing, and dashboard grid auto-placement" {
         ],
         total_matched_rows: 100,
     }
-    let pf = compute_plot_frame(res, 640.0, 360.0)
-    let bars = compute_bars(res, pf)
+    let pf = compute_plot_frame(bar_res, 640.0, 360.0)
+    assert pf.y_min == 0.0
+    assert pf.y_max == 250.0 || pf.y_max == 300.0
+    let bars = compute_bars(bar_res, pf)
     assert bars.len() == 3
     assert bars[1].h > bars[0].h
 
-    let hit = hit_test_chart(res, pf, pf.x + pf.w * 0.5, pf.y + pf.h * 0.5)
-    assert hit is .Some(1u64)
+    let hit_bar = hit_test_chart_anchor(bar_res, pf, pf.x + pf.w * 0.5, pf.y + pf.h * 0.5)
+    let .Some(hb) = hit_bar else { assert false; return }
+    assert hb.point_idx == 1u64
+    assert hb.anchor_y == bars[1].y
+    assert hit_test_chart(bar_res, pf, pf.x + pf.w * 0.5, pf.y + pf.h * 0.5) is .Some(1u64)
 
-    let dash = DashboardLayout {}
-    dash.add_widget("Chart 1", engine.AggregateQuery { dataset_id: "ds_1", x_axis_key: "region" })
-    dash.add_widget("Chart 2", engine.AggregateQuery { dataset_id: "ds_1", x_axis_key: "year" })
-    dash.add_widget("Chart 3", engine.AggregateQuery { dataset_id: "ds_1", x_axis_key: "cat" })
-    assert dash.widgets.len() == 3
-    assert dash.widgets[0].row == 0 && dash.widgets[0].col == 0
-    assert dash.widgets[1].row == 0 && dash.widgets[1].col == 6
-    assert dash.widgets[2].row == 1 && dash.widgets[2].col == 0
-    dash.swap_widgets(0, 1)
-    assert dash.widgets[0].col == 6 && dash.widgets[1].col == 0
+    // Line anchor hit-test
+    let line_res = bar_res.clone()
+    line_res.chart_type = .Line
+    let lpts = compute_line_points(line_res, pf)
+    let hit_line = hit_test_chart_anchor(line_res, pf, lpts[2].cx - 2.0, pf.y + pf.h * 0.5)
+    let .Some(hl) = hit_line else { assert false; return }
+    assert hl.point_idx == 2u64
+    assert hl.anchor_x == lpts[2].cx && hl.anchor_y == lpts[2].cy
+
+    // Pie angular hit-test: 2 equal slices -> right half is slice 0 (12..6 o'clock), left half is slice 1 (6..12 o'clock)
+    let pie_res = engine.AggregateResult {
+        dataset_id: "ds_1",
+        title: "Split",
+        chart_type: .Pie,
+        points: [
+            engine.ChartPoint { label: "A", values: [50.0] },
+            engine.ChartPoint { label: "B", values: [50.0] },
+        ],
+    }
+    let cx = pf.x + pf.w * 0.5
+    let cy = pf.y + pf.h * 0.5
+    let hit_r = hit_test_chart_anchor(pie_res, pf, cx + 40.0, cy)
+    let .Some(hr) = hit_r else { assert false; return }
+    assert hr.point_idx == 0u64 && hr.anchor_x > cx
+    let hit_l = hit_test_chart_anchor(pie_res, pf, cx - 40.0, cy)
+    let .Some(hll) = hit_l else { assert false; return }
+    assert hll.point_idx == 1u64 && hll.anchor_x < cx
+    assert hit_test_chart_anchor(pie_res, pf, pf.x + 1.0, pf.y + 1.0) is .None
 }
 
-test "native SVG, PNG (pkg/image), and PDF 1.4 exporters emit valid real artifacts" {
+test "native SVG, PNG (pkg/image), and CSV exporters emit valid artifacts" {
     let res = engine.AggregateResult {
         dataset_id: "ds_1",
         title: "Life Expectancy by Continent",
         chart_type: .Bar,
         aggregation: .Mean,
+        x_axis_key: "continent",
+        x_axis_label: "Continent",
+        y_axis_labels: ["Avg Life Exp"],
         points: [
             engine.ChartPoint { label: "Oceania", values: [74.3] },
             engine.ChartPoint { label: "Europe", values: [71.9] },
@@ -46,23 +117,20 @@ test "native SVG, PNG (pkg/image), and PDF 1.4 exporters emit valid real artifac
         total_matched_rows: 1704,
     }
 
-    // 1. SVG vector export
     let svg = render_chart_svg(res.clone(), 640, 400, true)
     assert svg.starts_with("<svg ")
-    assert svg.contains("#ff4935")
+    assert svg.contains("#ff3b30")
+    assert svg.contains("#121417")
     assert svg.contains("Life Expectancy by Continent")
+    assert svg.contains(">80<")
     assert svg.ends_with("</svg>\n")
 
-    // 2. PNG raster export via Blood's pkg/image (check real PNG magic bytes 89 50 4E 47!)
     let png = render_chart_png(res.clone(), 400, 260, true)?
     assert png.len() > 100
     assert png[0] == 0x89u8 && png[1] == 0x50u8 && png[2] == 0x4Eu8 && png[3] == 0x47u8
 
-    // 3. Pure-Blood PDF 1.4 export (check real %PDF-1.4 header, xref, %%EOF!)
-    let pdf = export_report_pdf("Executive Report", "gapminder.csv", [res])
-    let pdf_text = std.text.from_utf8(pdf)?
-    assert pdf_text.starts_with("%PDF-1.4")
-    assert pdf_text.contains("TRACER")
-    assert pdf_text.contains("xref")
-    assert pdf_text.contains("%%EOF")
+    let csv = export_result_csv(res)
+    assert csv.starts_with("Continent,Avg Life Exp\n")
+    assert csv.contains("Oceania,74.3\n")
+    assert csv.contains("Africa,48.9\n")
 }
