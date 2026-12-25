@@ -21,6 +21,10 @@ pub enum WorkerCmd {
         dataset_id: str
         x_col: str
         x_val: str
+        is_missing: bool
+        is_others: bool
+        kept_labels: Vec<str>
+        time_bucket: engine.TimeBucket
         filters: Vec<engine.FilterSpec>
         title: str
     }
@@ -40,6 +44,7 @@ pub enum AiCmd {
         prompt: str
         current_query: Option<engine.AggregateQuery>
         active_filters: Vec<engine.FilterSpec>
+        recent_turns: Vec<str>
     }
     Shutdown
 }
@@ -59,15 +64,17 @@ pub enum WorkerEvent {
     QueryOk {
         gen: u64
         chart: engine.AggregateResult
+        kpis: Vec<engine.QuickStat>
         insights: Option<Vec<ai.InsightItem>>
     }
     QueryErr { gen: u64, message: str }
-    TableWindowOk { gen: u64, page: engine.RowPage }
+    TableWindowOk { gen: u64, dataset_id: str, page: engine.RowPage }
     TableWindowErr { gen: u64, message: str }
-    DrilldownOk { gen: u64, title: str, page: engine.RowPage }
+    DrilldownOk { gen: u64, dataset_id: str, title: str, page: engine.RowPage }
     DrilldownErr { gen: u64, message: str }
+    DbError { message: str }
     ExportDone { message: str, is_error: bool }
-    AiPlanned { gen: u64, answer: ai.PlannedAnswer }
+    AiPlanned { gen: u64, dataset_id: str, answer: ai.PlannedAnswer }
 }
 
 /// Execute one database worker command against the exclusively owned `engine.Workspace`.
@@ -123,6 +130,11 @@ pub fn process_db_cmd(
             match move agg_res {
                 .Err(e) => .Some(.QueryErr { gen, message: e.message })
                 .Ok(chart) => {
+                    let kpis_res = try ws.compute_view_kpis(query.dataset_id.clone(), query.filters.clone(), chart.clone())
+                    let kpis: Vec<engine.QuickStat> = match move kpis_res {
+                        .Ok(list) => move list
+                        .Err(_) => []
+                    }
                     let ins_opt: Option<Vec<ai.InsightItem>> = if need_insights {
                         if ws.find_dataset_idx(query.dataset_id) is .Some(di) {
                             let m = ws.datasets[di].clone()
@@ -133,21 +145,32 @@ pub fn process_db_cmd(
                     } else {
                         .None
                     }
-                    .Some(.QueryOk { gen, chart, insights: move ins_opt })
+                    .Some(.QueryOk { gen, chart, kpis: move kpis, insights: move ins_opt })
                 }
             }
         }
         .FetchTableWindow { gen, dataset_id, filters, sort_col, sort_desc, offset, limit } => {
-            let res = try ws.fetch_rows_filtered(dataset_id, filters, sort_col, sort_desc, offset, limit)
+            let res = try ws.fetch_rows_filtered(dataset_id.clone(), filters, sort_col, sort_desc, offset, limit)
             match move res {
-                .Ok(page) => .Some(.TableWindowOk { gen, page })
+                .Ok(page) => .Some(.TableWindowOk { gen, dataset_id, page })
                 .Err(e) => .Some(.TableWindowErr { gen, message: e.message })
             }
         }
-        .Drilldown { gen, dataset_id, x_col, x_val, filters, title } => {
-            let res = try ws.drilldown_rows(dataset_id, x_col, x_val, filters, 0, 200)
+        .Drilldown { gen, dataset_id, x_col, x_val, is_missing, is_others, kept_labels, time_bucket, filters, title } => {
+            let res = try ws.drilldown_point(
+                dataset_id.clone(),
+                x_col,
+                x_val,
+                is_missing,
+                is_others,
+                kept_labels,
+                time_bucket,
+                filters,
+                0,
+                200,
+            )
             match move res {
-                .Ok(page) => .Some(.DrilldownOk { gen, title, page })
+                .Ok(page) => .Some(.DrilldownOk { gen, dataset_id, title, page })
                 .Err(e) => .Some(.DrilldownErr { gen, message: e.message })
             }
         }
@@ -187,9 +210,10 @@ pub fn process_db_cmd(
 /// Never touches DuckDB; safely falls back to `ai.plan_lens_local` on any failure.
 pub fn process_ai_cmd(move cmd: AiCmd) -> Option<WorkerEvent> needs { net_curl.HttpClient } {
     match move cmd {
-        .PlanOnline { gen, cfg, meta, prompt, current_query, active_filters } => {
-            let ans = ai.plan_lens_online(cfg, meta, prompt, current_query, active_filters)
-            .Some(.AiPlanned { gen, answer: move ans })
+        .PlanOnline { gen, cfg, meta, prompt, current_query, active_filters, recent_turns } => {
+            let ds_id = meta.id.clone()
+            let ans = ai.plan_lens_online_with_history(cfg, meta, prompt, current_query, active_filters, recent_turns)
+            .Some(.AiPlanned { gen, dataset_id: ds_id, answer: move ans })
         }
         .Shutdown => .None
     }
@@ -203,7 +227,13 @@ pub fn run_db_worker(
     evt_tx: std.sync.Channel<WorkerEvent>,
 ) needs { duckdb.Native, std.sys.Fs } {
     let ws_res = try engine.Workspace.open("", spill_dir, 4)
-    let .Ok(ws) = move ws_res else { return }
+    let ws = match move ws_res {
+        .Ok(w) => move w
+        .Err(e) => {
+            let _ = std.sync.Channel.send<WorkerEvent>(evt_tx, .DbError { message: "Database failed to open: ${e.message}" })
+            return
+        }
+    }
     defer ws.close()
     loop {
         let cmd_opt = try std.sync.Channel.recv<WorkerCmd>(cmd_rx)

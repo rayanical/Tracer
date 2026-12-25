@@ -40,6 +40,22 @@ pub struct PieSliceGeom {
     pub value: f64
 }
 
+@derive(Copy)
+pub struct PieGeom {
+    pub cx: f32
+    pub cy: f32
+    pub outer_r: f32
+    pub inner_r: f32
+    pub ring_r: f32
+    pub ring_w: f32
+}
+
+pub struct ScatterBounds {
+    pub x_min: f64
+    pub x_max: f64
+    pub x_ticks: Vec<f64>
+}
+
 /// Hit-test outcome including anchor coordinates for floating frosted tooltips and click popovers.
 @derive(Copy)
 pub struct HitResult {
@@ -51,6 +67,11 @@ pub struct HitResult {
 /// Compute human-readable Y-axis ticks using Heckbert 1-2-5 step scaling (e.g. `0, 20, 40, 60, 80`).
 pub fn compute_nice_ticks(y_min: f64, y_max: f64, target_count: u64) -> Vec<f64> {
     let out: Vec<f64> = []
+    if !is_finite_f64(y_min) || !is_finite_f64(y_max) {
+        out.push(0.0)
+        out.push(1.0)
+        return move out
+    }
     let count = if target_count < 2 { 2u64 } else if target_count > 16 { 16u64 } else { target_count }
     let lo = y_min
     let hi = y_max
@@ -60,12 +81,30 @@ pub fn compute_nice_ticks(y_min: f64, y_max: f64, target_count: u64) -> Vec<f64>
         hi = tmp
     }
     if hi == lo {
+        if abs_f64(lo) > 1e15 {
+            out.push(lo)
+            out.push(lo)
+            return move out
+        }
         hi = lo + 1.0
     }
-    let raw_step = (hi - lo) / (count - 1).to_f64()
+    let span = hi - lo
+    if !is_finite_f64(span) || span <= 0.0 {
+        out.push(lo)
+        out.push(hi)
+        return move out
+    }
+    let raw_step = span / (count - 1).to_f64()
+    if !is_finite_f64(raw_step) || raw_step <= 0.0 {
+        out.push(lo)
+        out.push(hi)
+        return move out
+    }
     let mag = pow10_floor(raw_step)
     let norm = raw_step / mag
-    let nice_norm = if norm <= 1.0 {
+    let nice_norm = if !is_finite_f64(norm) {
+        1.0
+    } else if norm <= 1.0 {
         1.0
     } else if norm <= 2.0 {
         2.0
@@ -75,8 +114,18 @@ pub fn compute_nice_ticks(y_min: f64, y_max: f64, target_count: u64) -> Vec<f64>
         10.0
     }
     let step = nice_norm * mag
+    if !is_finite_f64(step) || step <= 0.0 {
+        out.push(lo)
+        out.push(hi)
+        return move out
+    }
     let nice_min = floor_f64(lo / step) * step
     let nice_max = ceil_f64(hi / step) * step
+    if !is_finite_f64(nice_min) || !is_finite_f64(nice_max) {
+        out.push(lo)
+        out.push(hi)
+        return move out
+    }
 
     let eps = step * 0.001
     let cur = nice_min
@@ -84,11 +133,14 @@ pub fn compute_nice_ticks(y_min: f64, y_max: f64, target_count: u64) -> Vec<f64>
     while cur <= nice_max + eps && guard < 32 {
         let clean = if abs_f64(cur) < step * 0.000001 { 0.0 } else { cur }
         out.push(clean)
-        cur += step
+        let next = cur + step
+        if next == cur || !is_finite_f64(next) { break }
+        cur = next
         guard += 1
     }
     if out.len() < 2 {
-        out.push(nice_min + step)
+        let fallback_hi = nice_min + step
+        out.push(if is_finite_f64(fallback_hi) { fallback_hi } else { hi })
     }
     move out
 }
@@ -106,10 +158,12 @@ pub fn compute_plot_frame(res: engine.AggregateResult, total_w: f32, total_h: f3
     let raw_max = 1.0
     let has_any = false
     for p in res.points {
+        if p.is_missing { continue }
         for v in p.values {
+            if !is_finite_f64(v) { continue }
             if !has_any {
                 raw_min = if v < 0.0 { v } else { 0.0 }
-                raw_max = if v > 0.0 { v } else { 1.0 }
+                raw_max = if v > 0.0 { v } else { 0.0 }
                 has_any = true
             } else {
                 if v < raw_min { raw_min = v }
@@ -117,7 +171,12 @@ pub fn compute_plot_frame(res: engine.AggregateResult, total_w: f32, total_h: f3
             }
         }
     }
-    if raw_max <= raw_min { raw_max = raw_min + 1.0 }
+    if !has_any {
+        raw_min = 0.0
+        raw_max = 1.0
+    } else if raw_max <= raw_min {
+        raw_max = raw_min + 1.0
+    }
 
     let ticks = compute_nice_ticks(raw_min, raw_max, 5)
     let y_min = ticks[0]
@@ -127,9 +186,23 @@ pub fn compute_plot_frame(res: engine.AggregateResult, total_w: f32, total_h: f3
 
 /// Map a data value to vertical pixel coordinate inside a PlotFrame.
 pub fn value_to_y(pf: PlotFrame, v: f64) -> f32 {
+    if !is_finite_f64(v) || !is_finite_f64(pf.y_min) || !is_finite_f64(pf.y_max) {
+        return pf.y + pf.h
+    }
     let span = pf.y_max - pf.y_min
-    let norm = if span > 0.0 { (v - pf.y_min) / span } else { 0.0 }
-    let clamped = if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+    let norm = if is_finite_f64(span) && span > 0.0 {
+        (v - pf.y_min) / span
+    } else if pf.y_max > pf.y_min {
+        let half_span = pf.y_max * 0.5 - pf.y_min * 0.5
+        if is_finite_f64(half_span) && half_span > 0.0 {
+            (v * 0.5 - pf.y_min * 0.5) / half_span
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+    let clamped = if norm < 0.0 || !is_finite_f64(norm) { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
     pf.y + pf.h * (1.0 - clamped.to_f32())
 }
 
@@ -197,6 +270,96 @@ pub fn compute_line_points(res: engine.AggregateResult, pf: PlotFrame) -> Vec<Li
     move out
 }
 
+/// Compute true numeric scatter plot points mapped linearly onto `x_numeric` bounds.
+/// Falls back to point index when `x_numeric` is `.None`.
+pub fn compute_scatter_points(res: engine.AggregateResult, pf: PlotFrame) -> (Vec<LinePointGeom>, ScatterBounds) {
+    let out: Vec<LinePointGeom> = []
+    let n_pts = res.points.len()
+    if n_pts == 0 {
+        return (move out, ScatterBounds { x_min: 0.0, x_max: 1.0, x_ticks: [0.0, 1.0] })
+    }
+    let n_series: u64 = if res.points[0].values.len() == 0 { 1 } else { res.points[0].values.len() }
+
+    let has_num = false
+    let raw_xmin = 0.0
+    let raw_xmax = 1.0
+    for i in 0..n_pts {
+        let p = res.points[i]
+        if p.is_missing { continue }
+        if p.x_numeric is .Some(xv) && is_finite_f64(xv) {
+            if !has_num {
+                raw_xmin = xv
+                raw_xmax = xv
+                has_num = true
+            } else {
+                if xv < raw_xmin { raw_xmin = xv }
+                if xv > raw_xmax { raw_xmax = xv }
+            }
+        }
+    }
+    if !has_num {
+        raw_xmin = 0.0
+        raw_xmax = if n_pts <= 1 { 1.0 } else { (n_pts - 1).to_f64() }
+    } else if raw_xmax <= raw_xmin {
+        if abs_f64(raw_xmin) > 1e15 {
+            raw_xmax = raw_xmin
+        } else {
+            raw_xmin -= 0.5
+            raw_xmax += 0.5
+        }
+    }
+
+    let x_ticks = compute_nice_ticks(raw_xmin, raw_xmax, 5)
+    let x_min = x_ticks[0]
+    let x_max = x_ticks[x_ticks.len() - 1]
+    let span = x_max - x_min
+
+    for i in 0..n_pts {
+        let p = res.points[i]
+        if p.is_missing { continue }
+        let xv = match p.x_numeric {
+            .Some(v) => if is_finite_f64(v) { v } else { i.to_f64() }
+            .None => if n_pts == 1 { 0.5 } else { i.to_f64() }
+        }
+        let norm = if is_finite_f64(span) && span > 0.0 {
+            (xv - x_min) / span
+        } else if x_max > x_min {
+            let hs = x_max * 0.5 - x_min * 0.5
+            if is_finite_f64(hs) && hs > 0.0 { (xv * 0.5 - x_min * 0.5) / hs } else { 0.5 }
+        } else {
+            0.5
+        }
+        let clamped = if norm < 0.0 || !is_finite_f64(norm) { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+        let cx = pf.x + clamped.to_f32() * pf.w
+        for s in 0..n_series {
+            let v = if s < p.values.len() { p.values[s] } else { 0.0 }
+            if !is_finite_f64(v) { continue }
+            out.push(LinePointGeom {
+                point_idx: i,
+                series_idx: s,
+                cx,
+                cy: value_to_y(pf, v),
+                value: v,
+            })
+        }
+    }
+
+    (move out, ScatterBounds { x_min, x_max, x_ticks: move x_ticks })
+}
+
+/// Shared donut/pie geometry centered left of the right-side legend so rendering and hit-testing match to the pixel.
+pub fn compute_pie_geometry(pf: PlotFrame) -> PieGeom {
+    let cx = pf.x + pf.w * 0.30
+    let cy = pf.y + pf.h * 0.50
+    let min_d = if pf.h * 0.40 < pf.w * 0.24 { pf.h * 0.40 } else { pf.w * 0.24 }
+    let rad = if min_d > 36.0 { min_d } else { 36.0 }
+    let ring_w = rad * 0.42
+    let ring_r = rad * 0.72
+    let outer_r = ring_r + ring_w * 0.5
+    let inner_r = ring_r - ring_w * 0.5
+    PieGeom { cx, cy, outer_r, inner_r, ring_r, ring_w }
+}
+
 /// Compute pie / donut slice angles (in radians, starting at 12 o'clock: -PI/2 .. 3*PI/2).
 pub fn compute_pie_slices(res: engine.AggregateResult) -> Vec<PieSliceGeom> {
     let out: Vec<PieSliceGeom> = []
@@ -231,13 +394,11 @@ pub fn hit_test_chart_anchor(res: engine.AggregateResult, pf: PlotFrame, px: f32
     if res.chart_type == .Pie {
         let slices = compute_pie_slices(res)
         if slices.is_empty() { return .None }
-        let cx = pf.x + pf.w * 0.5
-        let cy = pf.y + pf.h * 0.5
-        let min_dim = if pf.w < pf.h { pf.w } else { pf.h }
-        let radius = min_dim * 0.42
-        let dx = (px - cx).to_f64()
-        let dy = (py - cy).to_f64()
-        if dx * dx + dy * dy > (radius * radius).to_f64() {
+        let g = compute_pie_geometry(pf)
+        let dx = (px - g.cx).to_f64()
+        let dy = (py - g.cy).to_f64()
+        let r2 = dx * dx + dy * dy
+        if r2 > (g.outer_r * g.outer_r).to_f64() || r2 < (g.inner_r * g.inner_r).to_f64() {
             return .None
         }
         let ang = atan2_f64(dy, dx)
@@ -249,11 +410,11 @@ pub fn hit_test_chart_anchor(res: engine.AggregateResult, pf: PlotFrame, px: f32
         for s in slices {
             if ang >= s.start_rad.to_f64() && ang <= s.end_rad.to_f64() {
                 let mid = (s.start_rad.to_f64() + s.end_rad.to_f64()) * 0.5
-                let ar = radius.to_f64() * 0.70
+                let ar = g.ring_r.to_f64()
                 return .Some(HitResult {
                     point_idx: s.point_idx,
-                    anchor_x: cx + (cos_f64(mid) * ar).to_f32(),
-                    anchor_y: cy + (sin_f64(mid) * ar).to_f32(),
+                    anchor_x: g.cx + (cos_f64(mid) * ar).to_f32(),
+                    anchor_y: g.cy + (sin_f64(mid) * ar).to_f32(),
                 })
             }
         }
@@ -265,7 +426,30 @@ pub fn hit_test_chart_anchor(res: engine.AggregateResult, pf: PlotFrame, px: f32
     }
 
     match res.chart_type {
-        .Line | .Area | .Scatter => {
+        .Scatter => {
+            let (pts, _sb) = compute_scatter_points(res, pf)
+            let best_idx: i64 = -1
+            let best_d2: f32 = 24.0 * 24.0 + 0.001
+            let best_x: f32 = pf.x
+            let best_y: f32 = pf.y
+            for p in pts {
+                let dx = p.cx - px
+                let dy = p.cy - py
+                let d2 = dx * dx + dy * dy
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_idx = p.point_idx.to_i64()
+                    best_x = p.cx
+                    best_y = p.cy
+                }
+            }
+            if best_idx >= 0 {
+                .Some(HitResult { point_idx: best_idx.to_u64(), anchor_x: best_x, anchor_y: best_y })
+            } else {
+                .None
+            }
+        }
+        .Line | .Area => {
             let pts = compute_line_points(res, pf)
             let best_idx: i64 = -1
             let best_dist: f32 = 1_000_000.0
@@ -341,34 +525,51 @@ pub fn recommend_chart_type(meta: engine.DatasetMeta, x_key: str, y_count: u64) 
 // Pure-Blood Math Helpers (Zero External Math Runtime Dependency)
 // ============================================================================
 
-priv fn abs_f64(v: f64) -> f64 {
+pub fn is_finite_f64(v: f64) -> bool {
+    v == v && (v - v) == 0.0
+}
+
+pub fn abs_f64(v: f64) -> f64 {
     if v < 0.0 { -v } else { v }
 }
 
 priv fn floor_f64(v: f64) -> f64 {
+    if !is_finite_f64(v) || abs_f64(v) > 1e15 { return v }
     let t = v.to_i64()
     let tf = t.to_f64()
     if tf > v { tf - 1.0 } else { tf }
 }
 
 priv fn ceil_f64(v: f64) -> f64 {
+    if !is_finite_f64(v) || abs_f64(v) > 1e15 { return v }
     let t = v.to_i64()
     let tf = t.to_f64()
     if tf < v { tf + 1.0 } else { tf }
 }
 
 priv fn pow10_floor(v: f64) -> f64 {
-    if v <= 0.0 { return 1.0 }
+    if !is_finite_f64(v) || v <= 0.0 { return 1.0 }
     let mag = 1.0
+    let guard: u64 = 0
     if v >= 1.0 {
-        while mag * 10.0 <= v { mag = mag * 10.0 }
+        while guard < 320 {
+            let next = mag * 10.0
+            if !is_finite_f64(next) || next > v { break }
+            mag = next
+            guard += 1
+        }
     } else {
-        while mag > v { mag = mag / 10.0 }
+        while mag > v && guard < 320 {
+            let next = mag / 10.0
+            if !is_finite_f64(next) || next <= 0.0 { break }
+            mag = next
+            guard += 1
+        }
     }
     mag
 }
 
-priv fn sin_f64(rad: f64) -> f64 {
+pub fn sin_f64(rad: f64) -> f64 {
     let pi = 3.141592653589793
     let tau = 6.283185307179586
     let x = rad
@@ -382,7 +583,7 @@ priv fn sin_f64(rad: f64) -> f64 {
     x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0 + x9 / 362880.0
 }
 
-priv fn cos_f64(rad: f64) -> f64 {
+pub fn cos_f64(rad: f64) -> f64 {
     sin_f64(rad + 1.5707963267948966)
 }
 
@@ -392,7 +593,7 @@ priv fn atan_unit(z: f64) -> f64 {
     z / (1.0 + 0.28125 * z2)
 }
 
-priv fn atan2_f64(y: f64, x: f64) -> f64 {
+pub fn atan2_f64(y: f64, x: f64) -> f64 {
     let pi = 3.141592653589793
     let half_pi = 1.5707963267948966
     if x == 0.0 {

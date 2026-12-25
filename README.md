@@ -6,7 +6,7 @@
 
 **Apple Preview for datasets — a fast, native, local-first data explorer built in Blood, Blood UI, and embedded DuckDB.**
 
-Zero Electron. Zero WebView. Zero local web servers. Compiles to a **3.4 MB native binary** (`21 MB` standalone macOS `.dmg` including DuckDB v1.5.6) with **5.20 ms engine startup**, **72.7 ms cold Metal + custom MSL shader first frame**, and **~127 FPS (`7.86 ms`) animated chart morphs**.
+Zero Electron. Zero WebView. Zero local web servers. Compiles to a **3.6 MB native binary** (`21 MB` standalone macOS `.dmg` including DuckDB v1.5.6) with **78.6 ms cold Metal + custom MSL shader first frame**, **~110 FPS (`9.11 ms`) animated chart morphs**, and **6.36 ms 1M-row virtualized table jumps**.
 
 [Highlights](#highlights) · [Screenshots](#screenshots) · [Performance](#performance) · [Architecture](#architecture) · [Build & Run](#build-and-run)
 
@@ -47,17 +47,16 @@ Measured on Apple Silicon macOS (8 cores, 16 GB RAM) with `--opt 3` release buil
 
 | Metric / Workload | Measured (`--opt 3`) | Details |
 | --- | ---: | --- |
-| **Native Binary / DMG Size** | **3.4 MB** (`21 MB` DMG) | Self-contained `Tracer.app` (58 MB incl. arm64 DuckDB v1.5.6) |
-| **Cold Engine Startup** | **5.20 ms** · `24.4 MiB` RSS | Headless DuckDB v1.5.6 init |
-| **Cold Metal First Frame + Shaders** | **72.73 ms** · `66.5 MiB` RSS | CoreText + `5.70 ms` MSL shader load + Metal present |
-| **Animated Chart Morph (10 frames)** | **7.86 ms / frame** (~127 FPS) | Spring-interpolated data/axes + live Metal shaders |
-| **Drop-to-First-Insight (Gapminder 1.7k)** | **20.68 ms** | `12.9 ms` import · `0.45 ms` overview · `5.8 ms` Metal |
-| **Drop-to-First-Insight (10k × 7)** | **51.60 ms** | `37.8 ms` import · `2.4 ms` overview · `8.3 ms` Metal |
-| **Drop-to-First-Insight (100k × 7)** | **278.48 ms** | `242.3 ms` import · `2.6 ms` overview · `13.9 ms` Metal |
-| **Chart Switch / Filter Toggle (100k)** | **11.04 ms** / **14.01 ms** | Cached query + layout + custom Metal shaders |
-| **Chart Switch / Filter Toggle (1M)** | **13.88 ms** / **21.28 ms** | Warm aggregation + Metal present |
+| **Native Binary / DMG Size** | **3.6 MB** (`21 MB` DMG) | Self-contained `Tracer.app` (58 MB incl. arm64 DuckDB v1.5.6) |
+| **Cold Metal First Frame + Shaders** | **78.63 ms** · `66.6 MiB` RSS | CoreText + `5.80 ms` MSL shader load + Metal present |
+| **Animated Chart Morph (10 frames)** | **9.11 ms / frame** (~110 FPS) | Spring-interpolated data/axes + live Metal shaders |
+| **Drop-to-First-Insight (Gapminder 1.7k)** | **22.88 ms** | `15.0 ms` import · `0.52 ms` overview · `6.05 ms` Metal |
+| **Drop-to-First-Insight (10k × 7)** | **53.88 ms** | `42.4 ms` import · `0.70 ms` overview · `9.11 ms` Metal |
+| **Drop-to-First-Insight (100k × 7)** | **310.94 ms** | `289.6 ms` import · `1.03 ms` overview · `18.0 ms` Metal |
+| **Chart Switch / Filter Toggle (100k)** | **10.56 ms** / **12.98 ms** | Cached query + layout + custom Metal shaders |
+| **Chart Switch / Filter Toggle (1M)** | **8.02 ms** / **18.25 ms** | Warm aggregation + Metal present |
 | **Hover Redraw Deduplication** | **1 / 100 events** | 100 same-bar pointer moves trigger 1 state revision |
-| **1M-Row `ui.VList` Jump to Row 500k** | **56.95 ms** | Windowed DuckDB fetch + virtualized list step |
+| **1M-Row `ui.VList` Jump to Row 500k** | **6.36 ms** | Keyset `_row_ordinal` DuckDB fetch + virtualized list step |
 
 ## Keyboard Shortcuts
 

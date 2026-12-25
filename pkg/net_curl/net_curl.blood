@@ -17,6 +17,7 @@ pub struct HttpRequest {
 pub struct HttpResponse {
     pub status: u64
     pub body: str
+    pub latency_ms: u64 = 0
 }
 
 /// Native audited libcurl C shim boundary (thread-safe: zero mutable globals; per-request CURL* easy handles).
@@ -32,6 +33,7 @@ pub shareable extern service CurlNative {
     ) -> Option<std.ffi.MutPtr<u8>> = "tracer_curl_request"
 
     priv fn resp_status(resp: std.ffi.MutPtr<u8>) -> i64 = "tracer_curl_resp_status"
+    priv fn resp_latency_ms(resp: std.ffi.MutPtr<u8>) -> u64 = "tracer_curl_resp_latency_ms"
     priv fn resp_len(resp: std.ffi.MutPtr<u8>) -> u64 = "tracer_curl_resp_len"
     priv fn resp_copy(resp: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "tracer_curl_resp_copy"
     priv fn resp_free(resp: std.ffi.MutPtr<u8>) = "tracer_curl_resp_free"
@@ -58,6 +60,15 @@ priv fn decode_buf(buf: Vec<u8>, n: u64) -> str {
 /// Live audited HTTPS client backed by OS libcurl (TLS 1.2+, full cert verification).
 pub layer Live: HttpClient needs { CurlNative } {
     fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        for h in req.headers {
+            let hb = std.bytes.of_str(h)
+            for i in 0..hb.len() {
+                let b = hb[i]
+                if b < 32u8 || b == 127u8 {
+                    fail HttpError { message: "Invalid control character in HTTP header" }
+                }
+            }
+        }
         let joined_hdrs = std.text.join(req.headers, "\n")
         let err = alloc_zero_bytes(1024)
         let err_len: u64 = 0
@@ -75,11 +86,12 @@ pub layer Live: HttpClient needs { CurlNative } {
         }
         defer CurlNative.resp_free(h)
         let status = CurlNative.resp_status(h).to_u64()
+        let latency_ms = CurlNative.resp_latency_ms(h)
         let n = CurlNative.resp_len(h)
         let out = alloc_zero_bytes(n)
         let copied = CurlNative.resp_copy(h, mut out)
         let body = decode_buf(out, copied)
-        HttpResponse { status, body }
+        HttpResponse { status, body, latency_ms }
     }
 }
 

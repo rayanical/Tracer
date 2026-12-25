@@ -345,3 +345,380 @@ test "Gemini Decisions 2 payload, parser, compare_by routing, filter merge, and 
     let bad_prob = "{\"answers\":{\"intent\":{\"choice\":\"update_view\",\"probabilities\":{\"update_view\":1.2},\"confidence\":0.9}}}"
     assert (try parse_and_validate_gemini_decisions(bad_prob, ["intent"])).is_err()
 }
+
+layer MockGeminiFailIfCalled: net_curl.HttpClient {
+    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        fail net_curl.HttpError { message: "fast-path command must not hit Gemini HTTP" }
+    }
+}
+
+layer MockGeminiCompoundPayload: net_curl.HttpClient {
+    fn send(req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        if !req.body.contains("continent != Africa") || !req.body.contains("year >= 1990") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"missing active filter summary\"}" }
+        }
+        if !req.body.contains("turn two") || !req.body.contains("turn three") || !req.body.contains("turn four") || req.body.contains("turn zero") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"history must include last 3 turns only\"}" }
+        }
+        if !req.body.contains("clear_filters") || !req.body.contains("explain_view") || !req.body.contains("histogram") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"missing expanded criteria\"}" }
+        }
+        if !req.body.contains("choose none if the grouping column is already on X axis") {
+            return net_curl.HttpResponse { status: 400, body: "{\"error\":\"missing compare_by none clarification\"}" }
+        }
+        let body = """
+{
+  "answers": {
+    "intent": { "type": "choice", "choice": "compare_groups", "probabilities": { "compare_groups": 0.96 }, "confidence": 0.96 },
+    "chart_type": { "type": "choice", "choice": "area", "probabilities": { "area": 0.92 }, "confidence": 0.92 },
+    "aggregation": { "type": "choice", "choice": "mean", "probabilities": { "mean": 0.95 }, "confidence": 0.95 },
+    "x_axis": { "type": "choice", "choice": "year", "probabilities": { "year": 0.98 }, "confidence": 0.98 },
+    "y_axis": { "type": "choice", "choice": "life_exp", "probabilities": { "life_exp": 0.97 }, "confidence": 0.97 },
+    "compare_by": { "type": "choice", "choice": "continent", "probabilities": { "continent": 0.94 }, "confidence": 0.94 }
+  }
+}
+"""
+        net_curl.HttpResponse { status: 200, body }
+    }
+}
+
+layer MockGeminiUpdateCountry: net_curl.HttpClient {
+    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        let body = """
+{
+  "answers": {
+    "intent": { "type": "choice", "choice": "update_view", "probabilities": { "update_view": 0.95 }, "confidence": 0.95 },
+    "chart_type": { "type": "choice", "choice": "bar", "probabilities": { "bar": 0.92 }, "confidence": 0.92 },
+    "aggregation": { "type": "choice", "choice": "mean", "probabilities": { "mean": 0.94 }, "confidence": 0.94 },
+    "x_axis": { "type": "choice", "choice": "country", "probabilities": { "country": 0.97 }, "confidence": 0.97 },
+    "y_axis": { "type": "choice", "choice": "life_exp", "probabilities": { "life_exp": 0.97 }, "confidence": 0.97 },
+    "compare_by": { "type": "choice", "choice": "none", "probabilities": { "none": 0.95 }, "confidence": 0.95 }
+  }
+}
+"""
+        net_curl.HttpResponse { status: 200, body }
+    }
+}
+
+layer MockGeminiExplain: net_curl.HttpClient {
+    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        let body = """
+{
+  "answers": {
+    "intent": { "type": "choice", "choice": "explain_view", "probabilities": { "explain_view": 0.94 }, "confidence": 0.94 },
+    "chart_type": { "type": "choice", "choice": "pie", "probabilities": { "pie": 0.5 }, "confidence": 0.5 },
+    "aggregation": { "type": "choice", "choice": "sum", "probabilities": { "sum": 0.5 }, "confidence": 0.5 },
+    "x_axis": { "type": "choice", "choice": "country", "probabilities": { "country": 0.5 }, "confidence": 0.5 },
+    "y_axis": { "type": "choice", "choice": "pop", "probabilities": { "pop": 0.5 }, "confidence": 0.5 },
+    "compare_by": { "type": "choice", "choice": "none", "probabilities": { "none": 0.9 }, "confidence": 0.9 }
+  }
+}
+"""
+        net_curl.HttpResponse { status: 200, body }
+    }
+}
+
+layer MockGeminiClearFilters: net_curl.HttpClient {
+    fn send(_req: net_curl.HttpRequest) -> net_curl.HttpResponse fails { net_curl.HttpError } {
+        let body = """
+{
+  "answers": {
+    "intent": { "type": "choice", "choice": "clear_filters", "probabilities": { "clear_filters": 0.98 }, "confidence": 0.98 },
+    "chart_type": { "type": "choice", "choice": "bar", "probabilities": { "bar": 0.9 }, "confidence": 0.9 },
+    "aggregation": { "type": "choice", "choice": "mean", "probabilities": { "mean": 0.9 }, "confidence": 0.9 },
+    "x_axis": { "type": "choice", "choice": "continent", "probabilities": { "continent": 0.9 }, "confidence": 0.9 },
+    "y_axis": { "type": "choice", "choice": "life_exp", "probabilities": { "life_exp": 0.9 }, "confidence": 0.9 },
+    "compare_by": { "type": "choice", "choice": "none", "probabilities": { "none": 0.9 }, "confidence": 0.9 }
+  }
+}
+"""
+        net_curl.HttpResponse { status: 200, body }
+    }
+}
+
+test "Gemini fast-path pure commands skip network and preserve context" {
+    provide { duckdb.Native, std.sys.Host, MockGeminiFailIfCalled } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { provider: .Gemini, enabled: true, gemini_api_key: "gm-test-only" }
+        let f_eu = engine.FilterSpec { column: "continent", op: .Neq, value: "Europe" }
+        let base_q = engine.AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "continent",
+            y_axis_keys: ["life_exp"],
+            aggregation: .Mean,
+            chart_type: .Bar,
+            filters: [f_eu.clone()],
+        }
+
+        let p_clr = plan_lens_online_with_history(cfg.clone(), meta.clone(), "clear filters", .Some(base_q.clone()), [f_eu.clone()], [])
+        assert p_clr.intent == .ClearFilters && p_clr.command is .ClearFilters && p_clr.audit is .None
+        let .Some(q_clr) = p_clr.query else { assert false; return }
+        assert q_clr.filters.is_empty() && q_clr.x_axis_key == "continent"
+
+        let p_rst = plan_lens_online_with_history(cfg.clone(), meta.clone(), "reset view", .Some(base_q.clone()), [f_eu.clone()], [])
+        assert p_rst.intent == .ResetView && p_rst.command is .ResetAll && p_rst.audit is .None
+
+        let p_tbl = plan_lens_online_with_history(cfg.clone(), meta.clone(), "show table", .Some(base_q.clone()), [], [])
+        assert p_tbl.intent == .ShowTable && p_tbl.command is .SwitchViewMode(true) && p_tbl.audit is .None
+
+        let p_cht = plan_lens_online_with_history(cfg.clone(), meta.clone(), "back to chart", .Some(base_q.clone()), [], [])
+        assert p_cht.intent == .ShowChart && p_cht.command is .SwitchViewMode(false) && p_cht.audit is .None
+
+        let p_top = plan_lens_online_with_history(cfg.clone(), meta.clone(), "top 5", .Some(base_q.clone()), [f_eu.clone()], [])
+        assert p_top.audit is .None
+        let .Some(q_top) = p_top.query else { assert false; return }
+        assert q_top.limit == 5u64 && q_top.sort_by == .Value && q_top.sort_desc == true
+        assert q_top.x_axis_key == "continent" && q_top.y_axis_keys[0] == "life_exp" && q_top.filters.len() == 1u64
+
+        let p_bot = plan_lens_online_with_history(cfg.clone(), meta.clone(), "bottom 5", .Some(base_q.clone()), [f_eu.clone()], [])
+        assert p_bot.audit is .None
+        let .Some(q_bot) = p_bot.query else { assert false; return }
+        assert q_bot.limit == 5u64 && q_bot.sort_by == .Value && q_bot.sort_desc == false
+        assert q_bot.filters.len() == 1u64
+
+        let p_sa = plan_lens_online_with_history(cfg.clone(), meta.clone(), "sort ascending", .Some(base_q.clone()), [], [])
+        assert p_sa.command is .SetSort { by: .Value, desc: false } && p_sa.audit is .None
+        let p_sl = plan_lens_online_with_history(cfg, meta, "sort by label", .Some(base_q), [], [])
+        assert p_sl.command is .SetSort { by: .Label, desc: false } && p_sl.audit is .None
+    }
+}
+
+test "Gemini multi-turn payload, compound filter merge, compare values, bottom N, explain_view, and schema limits" {
+    provide { duckdb.Native, std.sys.Host, MockGeminiCompoundPayload } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { provider: .Gemini, enabled: true, gemini_api_key: "gm-test-only" }
+
+        let f1 = engine.FilterSpec { column: "continent", op: .Neq, value: "Africa" }
+        let f2 = engine.FilterSpec { column: "year", op: .Gte, value: "1990" }
+        assert format_active_filters_summary([f1.clone(), f2.clone()]) == "continent != Africa, year >= 1990"
+
+        // High-cardinality numeric columns (e.g. gdp_percap) MUST appear in x_axis.criteria
+        let payload = build_gemini_decisions_payload_with_context(meta.clone(), "scatter", .None, [f1.clone()], [], false, 5u64)
+        assert payload.contains("\"gdp_percap\":") && payload.contains("\"life_exp\":")
+        assert payload.contains("\"histogram\":")
+
+        // 1-row dataset with send_samples=false omits exact min/max/mean; max_sample_rows caps samples at <= 5
+        let one_row = meta.clone()
+        one_row.row_count = 1u64
+        let s_priv = build_bounded_schema_json_with_limit(one_row.clone(), false, 5u64)
+        assert !s_priv.contains("\"min\":") && !s_priv.contains("\"max\":") && !s_priv.contains("\"mean\":")
+        let s_pub = build_bounded_schema_json_with_limit(one_row, true, 2u64)
+        assert s_pub.contains("\"min\":") && s_pub.contains("\"samples\":[")
+
+        let turns = ["turn zero", "turn one", "turn two", "turn three", "turn four"]
+        let p = plan_lens_online_with_history(cfg, meta, "exclude Africa and compare life expectancy over time since 1990", .None, [f1, f2], turns)
+        assert p.backend == "gemini-decision-2"
+        let .Some(q) = p.query else { assert false; return }
+        assert q.title == ""
+        assert q.x_axis_key == "year" && q.compare_by == "continent" && q.chart_type == .Area
+        assert q.filters.len() == 2u64
+        assert p.caption.contains("compared by Continent")
+        assert p.caption.contains("as an area chart")
+        assert p.caption.contains("excluding Africa")
+        assert p.caption.contains("year >= 1990")
+    }
+
+    provide { duckdb.Native, std.sys.Host, MockGeminiUpdateCountry } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { provider: .Gemini, enabled: true, gemini_api_key: "gm-test-only" }
+
+        let p_cmp = plan_lens_online_with_history(cfg.clone(), meta.clone(), "compare Europe vs Asia", .None, [], [])
+        let .Some(q_cmp) = p_cmp.query else { assert false; return }
+        assert q_cmp.title == ""
+        assert q_cmp.filters.len() == 1u64 && q_cmp.filters[0].op == .InValues
+        assert q_cmp.filters[0].values.len() == 2u64
+
+        let p_bot = plan_lens_online_with_history(cfg, meta, "bottom 3 countries by life expectancy", .None, [], [])
+        let .Some(q_bot) = p_bot.query else { assert false; return }
+        assert q_bot.limit == 3u64 && q_bot.sort_by == .Value && q_bot.sort_desc == false && q_bot.title == ""
+    }
+
+    provide { duckdb.Native, std.sys.Host, MockGeminiExplain } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { provider: .Gemini, enabled: true, gemini_api_key: "gm-test-only" }
+        let cur = engine.default_chart_query(meta)
+        let p_exp = plan_lens_online_with_history(cfg, meta, "what stands out here?", .Some(cur.clone()), [], [])
+        assert p_exp.intent == .ExplainView && p_exp.command is .ExplainOnly
+        assert !p_exp.caption.is_empty()
+    }
+
+    provide { duckdb.Native, std.sys.Host, MockGeminiClearFilters } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+        let cfg = AiConfig { provider: .Gemini, enabled: true, gemini_api_key: "gm-test-only" }
+        let p_cf = plan_lens_online_with_history(cfg, meta, "please remove any narrowing", .None, [], [])
+        assert p_cf.intent == .ClearFilters && p_cf.command is .ClearFilters
+    }
+}
+
+test "offline parser token overlap, agg stripping, transitions, histogram, scatter, compare_by, and filters" {
+    let synth = engine.DatasetMeta {
+        id: "ds_ops",
+        name: "ops.csv",
+        source_path: "ops.csv",
+        source_table: "ops",
+        active_table: "ops",
+        row_count: 500u64,
+        columns: [
+            engine.ColumnProfile { key: "device_id", original_header: "device_id", display_name: "Device ID", duck_type: "VARCHAR", role: .Categorical, can_group: true, unique_count: 10u64 },
+            engine.ColumnProfile { key: "customer_segment", original_header: "customer_segment", display_name: "Customer Segment", duck_type: "VARCHAR", role: .Categorical, can_group: true, unique_count: 4u64, sample_values: ["Enterprise", "SMB"] },
+            engine.ColumnProfile { key: "status", original_header: "status", display_name: "Status", duck_type: "VARCHAR", role: .Categorical, can_group: true, unique_count: 3u64, sample_values: ["Returned", "Completed"] },
+            engine.ColumnProfile { key: "error_count", original_header: "error_count", display_name: "Error Count", duck_type: "DOUBLE", role: .Metric, can_measure: true, preferred_agg: .Sum },
+            engine.ColumnProfile { key: "latency_ms", original_header: "latency_ms", display_name: "Latency MS", duck_type: "DOUBLE", role: .Metric, can_measure: true, preferred_agg: .Mean },
+            engine.ColumnProfile { key: "temp_c", original_header: "temp_c", display_name: "Temp C", duck_type: "DOUBLE", role: .Metric, can_measure: true, preferred_agg: .Mean },
+            engine.ColumnProfile { key: "churn_rate_pct", original_header: "churn_rate_pct", display_name: "Churn Rate Pct", duck_type: "DOUBLE", role: .Metric, can_measure: true, preferred_agg: .Mean },
+            engine.ColumnProfile { key: "order_amount", original_header: "order_amount", display_name: "Order Amount", duck_type: "DOUBLE", role: .Metric, format: .Currency, can_measure: true, preferred_agg: .Sum },
+            engine.ColumnProfile { key: "mrr", original_header: "mrr", display_name: "MRR", duck_type: "DOUBLE", role: .Metric, format: .Currency, can_measure: true, preferred_agg: .Sum },
+        ],
+    }
+
+    // "total error count by device id" detects Sum (NOT Count from "error_count")!
+    let p_err = plan_lens_local(synth.clone(), "total error count by device id", .None, [])
+    let .Some(q_err) = p_err.query else { assert false; return }
+    assert q_err.x_axis_key == "device_id" && q_err.y_axis_keys[0] == "error_count" && q_err.aggregation == .Sum && q_err.title == ""
+
+    // Token overlap: latency -> latency_ms, segment -> customer_segment, churn -> churn_rate_pct, recurring revenue -> mrr
+    let p_lat = plan_lens_local(synth.clone(), "average latency by segment", .None, [])
+    let .Some(q_lat) = p_lat.query else { assert false; return }
+    assert q_lat.x_axis_key == "customer_segment" && q_lat.y_axis_keys[0] == "latency_ms" && q_lat.aggregation == .Mean
+
+    let p_ch = plan_lens_local(synth.clone(), "churn by segment", .None, [])
+    let .Some(q_ch) = p_ch.query else { assert false; return }
+    assert q_ch.y_axis_keys[0] == "churn_rate_pct"
+
+    let p_mrr = plan_lens_local(synth.clone(), "monthly recurring revenue by segment", .None, [])
+    let .Some(q_mrr) = p_mrr.query else { assert false; return }
+    assert q_mrr.y_axis_keys[0] == "mrr"
+
+    // Sample value filter + currency threshold filter merged together
+    let p_ord = plan_lens_local(synth.clone(), "show returned orders over $500 by segment", .None, [])
+    let .Some(q_ord) = p_ord.query else { assert false; return }
+    assert q_ord.filters.len() == 2u64
+    let saw_ret = false
+    let saw_500 = false
+    for f in q_ord.filters {
+        if f.column == "status" && f.op == .Eq && f.value == "Returned" { saw_ret = true }
+        if f.column == "order_amount" && f.op == .Gt && f.value == "500" { saw_500 = true }
+    }
+    assert saw_ret && saw_500
+
+    // Histogram: "distribution of order amount"
+    let p_hist = plan_lens_local(synth.clone(), "distribution of order amount", .None, [])
+    let .Some(q_hist) = p_hist.query else { assert false; return }
+    assert q_hist.chart_type == .Histogram && q_hist.x_axis_key == "order_amount" && q_hist.y_axis_keys.is_empty() && q_hist.aggregation == .Count
+
+    // Scatter: "relationship between temp_c and latency_ms" and "temp_c vs latency_ms"
+    let p_sc1 = plan_lens_local(synth.clone(), "relationship between temp_c and latency_ms", .None, [])
+    let .Some(q_sc1) = p_sc1.query else { assert false; return }
+    assert q_sc1.chart_type == .Scatter && q_sc1.x_axis_key == "temp_c" && q_sc1.y_axis_keys[0] == "latency_ms"
+
+    let p_sc2 = plan_lens_local(synth, "temp_c vs latency_ms", .None, [])
+    let .Some(q_sc2) = p_sc2.query else { assert false; return }
+    assert q_sc2.chart_type == .Scatter && q_sc2.x_axis_key == "temp_c" && q_sc2.y_axis_keys[0] == "latency_ms"
+
+    // Gapminder context transitions, compare_by offline, and bottom N
+    provide { duckdb.Native, std.sys.Host } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+
+        let line_yr = engine.AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "year",
+            y_axis_keys: ["pop"],
+            aggregation: .Sum,
+            chart_type: .Line,
+            sort_by: .Label,
+            sort_desc: false,
+        }
+        // Temporal -> categorical defaults to Bar + Value desc
+        let p_cat = plan_lens_local(meta.clone(), "by continent", .Some(line_yr.clone()), [])
+        let .Some(q_cat) = p_cat.query else { assert false; return }
+        assert q_cat.x_axis_key == "continent" && q_cat.chart_type == .Bar && q_cat.sort_by == .Value && q_cat.sort_desc == true
+
+        // Y change without agg keyword adopts preferred_agg (Mean for life_exp, not stale Sum)
+        let p_y = plan_lens_local(meta.clone(), "life expectancy by continent", .Some(line_yr), [])
+        let .Some(q_y) = p_y.query else { assert false; return }
+        assert q_y.y_axis_keys[0] == "life_exp" && q_y.aggregation == .Mean
+
+        // Multi-series compare_by offline
+        let p_co = plan_lens_local(meta.clone(), "compare life expectancy across continent over time", .None, [])
+        let .Some(q_co) = p_co.query else { assert false; return }
+        assert q_co.x_axis_key == "year" && q_co.compare_by == "continent" && q_co.chart_type == .Line && q_co.title == ""
+
+        // Bottom N with plural "countries"
+        let p_bn = plan_lens_local(meta.clone(), "bottom 5 countries by life expectancy", .None, [])
+        let .Some(q_bn) = p_bn.query else { assert false; return }
+        assert q_bn.x_axis_key == "country" && q_bn.limit == 5u64 && q_bn.sort_by == .Value && q_bn.sort_desc == false
+    }
+}
+
+test "discover_insights scans all points instead of assuming index 0 is max" {
+    provide { duckdb.Native, std.sys.Host } {
+        let csv_path = "/tmp/tracer_insights_max_test.csv"
+        std.sys.Fs.write(csv_path, std.bytes.of_str("year,revenue\n2020,10\n2021,95\n2022,30\n"))?
+        defer { let _ = try std.sys.Fs.remove(csv_path) }
+
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file(csv_path, engine.ImportSettings {})?
+        let insights = discover_insights(mut ws, meta)
+        assert insights.len() >= 2u64
+        // 2021 (95) MUST be identified as top group/leader, NOT 2020 (10)!
+        assert insights[0].title.contains("2021")
+        assert !insights[0].title.contains("2020")
+        // Trend must run chronologically ascending (2020 -> 2022: rose, NOT fell!)
+        assert insights[1].title.contains("rose")
+        assert insights[1].detail.contains("(2020)")
+    }
+}
+
+test "offline planner no Line leak on categorical X, split follow-up, and currency primary metric" {
+    provide { duckdb.Native, std.sys.Host } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let meta = ws.import_file("assets/datasets/gapminder.csv", engine.ImportSettings {})?
+
+        // Cold categorical prompt (current_query == .None) must switch to Bar, not leak default Line
+        let p_cold = plan_lens_local(meta.clone(), "average life expectancy by continent", .None, [])
+        let .Some(q_cold) = p_cold.query else { assert false; return }
+        assert q_cold.x_axis_key == "continent" && q_cold.chart_type == .Bar && q_cold.aggregation == .Mean
+
+        // Bar -> temporal follow-up transitions cleanly to Line
+        let p_yr = plan_lens_local(meta.clone(), "break that down by year", .Some(q_cold), [])
+        let .Some(q_yr) = p_yr.query else { assert false; return }
+        assert q_yr.x_axis_key == "year" && q_yr.chart_type == .Line && q_yr.sort_desc == false
+
+        // Temporal -> "compare by continent" follow-up preserves x=year and sets compare_by=continent
+        let p_cmp = plan_lens_local(meta.clone(), "compare by continent", .Some(q_yr), [])
+        let .Some(q_cmp) = p_cmp.query else { assert false; return }
+        assert q_cmp.x_axis_key == "year" && q_cmp.compare_by == "continent" && q_cmp.chart_type == .Line
+
+        // Gapminder insights trend must report rising population 1952 -> 2007
+        let ins = discover_insights(mut ws, meta.clone())
+        let found_rose = false
+        for it in ins {
+            if it.category == "trend" && it.title.contains("rose") && it.detail.contains("(1952)") {
+                found_rose = true
+            }
+        }
+        assert found_rose
+
+        // Currency primary metric preference: order_amount chosen over earlier quantity column
+        let ecom_path = "/tmp/tracer_currency_primary_test.csv"
+        std.sys.Fs.write(ecom_path, std.bytes.of_str("order_date,category,quantity,order_amount\n2025-01-01,A,2,$120.50\n2025-01-02,B,3,$450.00\n2025-01-03,A,1,($80.00)\n"))?
+        defer { let _ = try std.sys.Fs.remove(ecom_path) }
+        let emeta = ws.import_file(ecom_path, engine.ImportSettings {})?
+        let ov = ws.build_instant_overview(emeta.id)?
+        assert ov.query.y_axis_keys.len() == 1u64 && ov.query.y_axis_keys[0] == "order_amount"
+    }
+}

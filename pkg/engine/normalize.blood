@@ -112,19 +112,37 @@ pub fn humanize_key(key: str) -> str {
     out.to_str() ?? key.clone()
 }
 
-/// Detect CSV delimiter from header + sample lines (`,`, `;`, `\t`, `|`).
+/// Detect CSV delimiter from header + sample lines (`,`, `;`, `\t`, `|`), skipping leading empty lines.
 pub fn sniff_delimiter(sample: [u8]) -> u8 {
     let candidates: [u8; 4] = [44u8, 59u8, 9u8, 124u8] // ',', ';', '\t', '|'
     let best: u8 = 44u8
     let best_score: u64 = 0
-    let lines_checked: u64 = 0
-    // Scan first 8 KiB
+    // Skip leading empty / whitespace-only lines (preserving '\t' since it can be a delimiter)
     let limit = if sample.len() > 8192 { 8192 } else { sample.len() }
+    let start_off: u64 = 0
+    let line_start: u64 = 0
+    let line_has_content = false
+    for i in 0..limit {
+        let b = sample[i]
+        if b == 10u8 {
+            if line_has_content {
+                start_off = line_start
+                break
+            }
+            line_start = i + 1
+            start_off = line_start
+        } else if b != 13u8 && b != 32u8 {
+            line_has_content = true
+        }
+    }
+    if line_has_content && start_off == limit {
+        start_off = line_start
+    }
     for delim in candidates {
         let counts: Vec<u64> = []
         let in_quote = false
         let c: u64 = 0
-        for i in 0..limit {
+        for i in start_off..limit {
             let b = sample[i]
             if b == 34u8 {
                 in_quote = !in_quote
@@ -149,10 +167,8 @@ pub fn sniff_delimiter(sample: [u8]) -> u8 {
         if score > best_score {
             best_score = score
             best = delim
-            lines_checked = counts.len()
         }
     }
-    let _ = lines_checked
     best
 }
 
@@ -251,6 +267,26 @@ pub fn is_identifier_name(key: str) -> bool {
     false
 }
 
+priv fn has_key_token(key: str, tok: str) -> bool {
+    for part in key.split("_") {
+        if part == tok { return true }
+    }
+    false
+}
+
+/// True for all numeric DuckDB column types (integers, unsigned, float, double, hugeint, DECIMAL*).
+pub fn is_numeric_duck_type(dtype: str) -> bool {
+    dtype == "TINYINT" || dtype == "SMALLINT" || dtype == "INTEGER" || dtype == "BIGINT"
+        || dtype == "HUGEINT" || dtype == "UTINYINT" || dtype == "USMALLINT"
+        || dtype == "UINTEGER" || dtype == "UBIGINT" || dtype == "UHUGEINT"
+        || dtype == "FLOAT" || dtype == "DOUBLE" || dtype.starts_with("DECIMAL")
+}
+
+/// True for all DuckDB date and timestamp column types (DATE, TIMESTAMP*, TIMESTAMPTZ).
+pub fn is_temporal_duck_type(dtype: str) -> bool {
+    dtype == "DATE" || dtype.starts_with("TIMESTAMP")
+}
+
 /// Detect whether a column name suggests a quantitative measure.
 pub fn is_measure_hint(key: str) -> bool {
     key.contains("amount") || key.contains("price") || key.contains("cost") || key.contains("revenue")
@@ -262,6 +298,10 @@ pub fn is_measure_hint(key: str) -> bool {
         || key.contains("temp") || key.contains("weight") || key.contains("height") || key.contains("value")
         || key.contains("measure") || key.contains("pct") || key.contains("percent") || key.contains("margin")
         || key.contains("carat") || key.contains("depth") || key.contains("bill")
+        || key.contains("spend") || key.contains("humidity") || key.contains("pressure")
+        || key.contains("latency") || key.contains("ratio")
+        || has_key_token(key, "mrr") || has_key_token(key, "arr")
+        || has_key_token(key, "fee") || has_key_token(key, "fees") || has_key_token(key, "nps")
 }
 
 /// Detect whether a column name suggests a calendar component or temporal axis.
@@ -274,9 +314,8 @@ pub fn is_temporal_name(key: str) -> bool {
 
 /// Deterministic semantic role & capability inference (preserves Analytico's `infer_column_usage`).
 pub fn infer_column_profile(move col: ColumnProfile, total_rows: u64) -> ColumnProfile {
-    let is_num = col.duck_type == "BIGINT" || col.duck_type == "UBIGINT" || col.duck_type == "DOUBLE"
-        || col.duck_type == "INTEGER" || col.duck_type == "FLOAT" || col.duck_type == "DECIMAL"
-    let is_date = col.duck_type == "DATE" || col.duck_type == "TIMESTAMP"
+    let is_num = is_numeric_duck_type(col.duck_type)
+    let is_date = is_temporal_duck_type(col.duck_type)
 
     if is_date {
         col.role = .Temporal
@@ -310,7 +349,10 @@ pub fn infer_column_profile(move col: ColumnProfile, total_rows: u64) -> ColumnP
             return move col
         }
         // High-uniqueness integer without measure hint -> Identifier if nearly 1:1 with rows
-        let is_int = col.duck_type == "BIGINT" || col.duck_type == "UBIGINT" || col.duck_type == "INTEGER"
+        let is_int = col.duck_type == "TINYINT" || col.duck_type == "SMALLINT" || col.duck_type == "INTEGER"
+            || col.duck_type == "BIGINT" || col.duck_type == "HUGEINT"
+            || col.duck_type == "UTINYINT" || col.duck_type == "USMALLINT"
+            || col.duck_type == "UINTEGER" || col.duck_type == "UBIGINT" || col.duck_type == "UHUGEINT"
         if is_int && total_rows >= 20 && col.unique_count == col.non_null_count && !is_measure_hint(col.key) {
             col.role = .Identifier
             col.format = .Identifier
@@ -323,8 +365,11 @@ pub fn infer_column_profile(move col: ColumnProfile, total_rows: u64) -> ColumnP
         col.role = .Metric
         if col.format == .General {
             if col.key.contains("usd") || col.key.contains("price") || col.key.contains("revenue")
-                || col.key.contains("salary") || col.key.contains("cost") || col.key.contains("fare")
-                || col.key.contains("gdp") || col.key.contains("amount")
+                || col.key.contains("sales") || col.key.contains("salary") || col.key.contains("cost")
+                || col.key.contains("fare") || col.key.contains("gdp") || col.key.contains("amount")
+                || col.key.contains("spend") || col.key.contains("margin")
+                || has_key_token(col.key, "mrr") || has_key_token(col.key, "arr")
+                || has_key_token(col.key, "fee") || has_key_token(col.key, "fees")
             {
                 col.format = .Currency
             } else if col.key.contains("pct") || col.key.contains("percent") || col.key.contains("rate") {
@@ -336,9 +381,12 @@ pub fn infer_column_profile(move col: ColumnProfile, total_rows: u64) -> ColumnP
         col.can_group = col.unique_count <= 50
         col.can_measure = true
         col.automatic_measure = true
-        col.preferred_agg = if col.key.contains("price") || col.key.contains("rate") || col.key.contains("score")
+        col.preferred_agg = if col.key.contains("price") || col.key.contains("rate") || col.key.contains("ratio")
+            || col.key.contains("pct") || col.key.contains("percent") || col.key.contains("score")
             || col.key.contains("age") || col.key.contains("life") || col.key.contains("avg")
             || col.key.contains("temp") || col.key.contains("gdp")
+            || col.key.contains("humidity") || col.key.contains("pressure") || col.key.contains("latency")
+            || has_key_token(col.key, "nps")
         {
             .Mean
         } else {
@@ -397,12 +445,21 @@ pub fn default_chart_query(meta: DatasetMeta) -> AggregateQuery {
         }
     }
 
-    // Prefer first automatic measure for Y
+    // Prefer additive Currency automatic measure first (e.g. revenue/order_amount/mrr over quantity)
     for c in meta.columns {
-        if c.automatic_measure && c.key != x_key {
+        if c.automatic_measure && c.format == .Currency && c.preferred_agg == .Sum && c.key != x_key {
             y_key = c.key.clone()
             y_agg = c.preferred_agg
             break
+        }
+    }
+    if y_key.is_empty() {
+        for c in meta.columns {
+            if c.automatic_measure && c.key != x_key {
+                y_key = c.key.clone()
+                y_agg = c.preferred_agg
+                break
+            }
         }
     }
 
@@ -423,7 +480,10 @@ pub fn default_chart_query(meta: DatasetMeta) -> AggregateQuery {
         y_axis_keys: move y_keys,
         aggregation: agg,
         chart_type,
+        limit: if x_is_temporal { 200 } else { 20 },
         sort_by: if x_is_temporal { .Label } else { .Value },
+        sort_desc: !x_is_temporal,
+        group_others: !x_is_temporal,
         title,
     }
 }

@@ -48,6 +48,9 @@ pub fn xlsx_to_csv_bytes(raw: [u8]) -> Vec<u8> fails { EngineError } {
     if max_cols == 0 {
         fail EngineError { message: "XLSX worksheet has zero columns" }
     }
+    if max_cols > 256 {
+        fail EngineError { message: "XLSX worksheet exceeds 256 column limit (found ${max_cols})" }
+    }
 
     let out = std.bytes.Bytes.with_capacity(sheet_bytes.len())
     let csv_opts = csv.Options.rfc4180()
@@ -95,6 +98,12 @@ priv fn parse_shared_strings(data: [u8]) -> Vec<str> fails { EngineError } {
                             cur.clear()
                         }
                     }
+                    .EmptyTag => {
+                        if token.named(buf, "si") {
+                            out.push("")
+                            cur.clear()
+                        }
+                    }
                     .Text => {
                         if in_si && in_t {
                             let decoded = xml.decode(token.content(buf))
@@ -111,17 +120,25 @@ priv fn parse_shared_strings(data: [u8]) -> Vec<str> fails { EngineError } {
 }
 
 /// Convert Excel column letters (e.g. "A1" -> 0, "B3" -> 1, "AA5" -> 26).
-priv fn parse_col_index(cell_ref: str) -> u64 {
+/// Caps at 256 columns (`IV`) with overflow checking to prevent memory DoS.
+priv fn parse_col_index(cell_ref: str) -> u64 fails { EngineError } {
     let bytes = std.bytes.of_str(cell_ref)
     let col: u64 = 0
     for i in 0..bytes.len() {
         let b = bytes[i]
-        if b >= 65 && b <= 90 {
-            col = col * 26 + (b - 64).to_u64()
+        let digit: u64 = if b >= 65 && b <= 90 {
+            (b - 64).to_u64()
         } else if b >= 97 && b <= 122 {
-            col = col * 26 + (b - 96).to_u64()
+            (b - 96).to_u64()
         } else {
             break
+        }
+        if col > 1000 {
+            fail EngineError { message: "XLSX column reference '${cell_ref}' exceeds 256 column limit" }
+        }
+        col = col * 26 + digit
+        if col > 256 {
+            fail EngineError { message: "XLSX column reference '${cell_ref}' exceeds 256 column limit" }
         }
     }
     if col == 0 { 0 } else { col - 1 }
@@ -161,8 +178,13 @@ priv fn parse_worksheet_rows(data: [u8], shared: [str]) -> Vec<Vec<str>> fails {
                                 .None => ""
                             }
                             cell_col = match token.attr(buf, "r") {
-                                .Some(a) => parse_col_index(a.value(buf))
-                                .None => cur_row.len()
+                                .Some(a) => parse_col_index(a.value(buf))?
+                                .None => {
+                                    if cur_row.len() >= 256 {
+                                        fail EngineError { message: "XLSX row exceeds 256 column limit" }
+                                    }
+                                    cur_row.len()
+                                }
                             }
                         } else if in_cell && token.named(buf, "v") {
                             in_val = true

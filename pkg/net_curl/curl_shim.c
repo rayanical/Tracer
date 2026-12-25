@@ -1,10 +1,17 @@
 #include <curl/curl.h>
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define TRACER_MAX_HTTP_BODY (16ULL * 1024ULL * 1024ULL)
+
+static pthread_once_t g_curl_init_once = PTHREAD_ONCE_INIT;
+
+static void do_curl_global_init(void) {
+    (void)curl_global_init(CURL_GLOBAL_DEFAULT);
+}
 
 typedef struct {
     uint8_t *data;
@@ -64,6 +71,7 @@ static void copy_err(const char *msg, uint8_t *err, uint64_t cap, uint64_t *err_
 
 typedef struct {
     long status_code;
+    uint64_t latency_ms;
     CurlBuf body;
 } TracerHttpResponse;
 
@@ -76,6 +84,7 @@ void *tracer_curl_request(
     uint8_t *err_buf, uint64_t err_cap, uint64_t *err_len
 ) {
     if (err_len) *err_len = 0;
+    pthread_once(&g_curl_init_once, do_curl_global_init);
     CURL *curl = curl_easy_init();
     if (!curl) {
         copy_err("curl_easy_init failed", err_buf, err_cap, err_len);
@@ -105,14 +114,40 @@ void *tracer_curl_request(
     if (headers_len > 0 && headers_nl) {
         uint64_t start = 0;
         for (uint64_t i = 0; i <= headers_len; i++) {
+            if (i < headers_len && headers_nl[i] != '\n') {
+                uint8_t b = headers_nl[i];
+                if (b < 32 || b == 127) {
+                    if (hdrs) curl_slist_free_all(hdrs);
+                    free(cmethod);
+                    free(curl_url);
+                    curl_easy_cleanup(curl);
+                    copy_err("Invalid control character in HTTP header", err_buf, err_cap, err_len);
+                    return NULL;
+                }
+            }
             if (i == headers_len || headers_nl[i] == '\n') {
                 uint64_t seg_len = i - start;
                 if (seg_len > 0) {
                     char *line = dup_slice(headers_nl + start, seg_len);
-                    if (line) {
-                        hdrs = curl_slist_append(hdrs, line);
-                        free(line);
+                    if (!line) {
+                        if (hdrs) curl_slist_free_all(hdrs);
+                        free(cmethod);
+                        free(curl_url);
+                        curl_easy_cleanup(curl);
+                        copy_err("out of memory", err_buf, err_cap, err_len);
+                        return NULL;
                     }
+                    struct curl_slist *next = curl_slist_append(hdrs, line);
+                    free(line);
+                    if (!next) {
+                        if (hdrs) curl_slist_free_all(hdrs);
+                        free(cmethod);
+                        free(curl_url);
+                        curl_easy_cleanup(curl);
+                        copy_err("out of memory", err_buf, err_cap, err_len);
+                        return NULL;
+                    }
+                    hdrs = next;
                 }
                 start = i + 1;
             }
@@ -167,6 +202,10 @@ void *tracer_curl_request(
         resp = NULL;
     } else {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp->status_code);
+        double total_s = 0.0;
+        if (curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME, &total_s) == CURLE_OK && total_s >= 0.0) {
+            resp->latency_ms = (uint64_t)(total_s * 1000.0 + 0.5);
+        }
     }
 
     if (hdrs) curl_slist_free_all(hdrs);
@@ -179,6 +218,11 @@ void *tracer_curl_request(
 int64_t tracer_curl_resp_status(void *resp_ptr) {
     if (!resp_ptr) return 0;
     return (int64_t)((TracerHttpResponse *)resp_ptr)->status_code;
+}
+
+uint64_t tracer_curl_resp_latency_ms(void *resp_ptr) {
+    if (!resp_ptr) return 0;
+    return ((TracerHttpResponse *)resp_ptr)->latency_ms;
 }
 
 uint64_t tracer_curl_resp_len(void *resp_ptr) {
@@ -203,6 +247,7 @@ void tracer_curl_resp_free(void *resp_ptr) {
 }
 
 int32_t tracer_curl_version(uint8_t *out, uint64_t cap, uint64_t *out_len) {
+    pthread_once(&g_curl_init_once, do_curl_global_init);
     const char *v = curl_version();
     if (!v) v = "unknown";
     size_t n = strlen(v);

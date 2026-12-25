@@ -100,6 +100,7 @@ test "gapminder CSV matches exact Analytico aggregation checksum, overall chart,
             aggregation: .Mean,
             chart_type: .Line,
             sort_by: .Label,
+            sort_desc: false,
             compare_by: "continent",
             limit: 20,
         })?
@@ -307,5 +308,261 @@ test "TSV and XLSX import_file round-trip cleanly" {
         assert m_xlsx.format == .Xlsx
         assert m_xlsx.row_count == 2
         assert m_xlsx.columns[1].duck_type == "BIGINT"
+    }
+}
+
+test "ingestion fixes: signed decimals, 0%, accounting currency, invalid '$,,,', peek past row 1, leading blank lines, and hints" {
+    provide { duckdb.Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tracer-ing-")?
+        defer { let _ = try tmp.close() }
+        let p = "${tmp.path()}/tricky.csv"
+        let clean = "delta,zero_sign,rate,acct,bad_curr,mixed_peek,code\n-0.5,-0,0%,($120.50),\"$,,,\",N/A,00123\n+0.25,+0,50%,+$45.00,\"$,,,\",$10,01234\n0.75,1,100%,$20.00,\"$,,,\",$20,00999\n"
+        std.sys.write_text(p, clean)?
+
+        let ws = Workspace.open("", "", 2)?
+        defer ws.close()
+        let m = ws.import_file(p, ImportSettings {})?
+        assert m.columns[0].duck_type == "DOUBLE"
+        assert m.columns[1].duck_type == "BIGINT"
+        assert m.columns[2].duck_type == "DOUBLE"
+        assert m.columns[3].duck_type == "DOUBLE"
+        assert m.columns[4].duck_type == "VARCHAR"
+        assert m.columns[5].duck_type == "VARCHAR"
+        assert m.columns[6].duck_type == "VARCHAR"
+
+        // Accounting negative ($120.50) -> -120.5, 0% -> 0.0
+        let pg = ws.fetch_rows(m.id.clone(), 0, 5)?
+        assert pg.rows[0][2] == "0.0"
+        assert pg.rows[0][3] == "-120.5"
+        assert pg.rows[1][3] == "45.0"
+
+        // Leading blank lines skipped in sniff_delimiter
+        let semi = std.bytes.of_str("\n\r\n  \na;b;c\n1;2;3\n")
+        assert sniff_delimiter(semi) == 59u8
+
+        // Expanded semantic hints
+        let p_hints = infer_column_profile(ColumnProfile { key: "mrr", original_header: "MRR", display_name: "MRR", duck_type: "DOUBLE", non_null_count: 10, unique_count: 8 }, 10)
+        assert p_hints.format == .Currency
+        let p_nps = infer_column_profile(ColumnProfile { key: "nps", original_header: "NPS", display_name: "NPS", duck_type: "DOUBLE", non_null_count: 10, unique_count: 8 }, 10)
+        assert p_nps.preferred_agg == .Mean
+        let p_carrier = infer_column_profile(ColumnProfile { key: "carrier", original_header: "Carrier", display_name: "Carrier", duck_type: "DOUBLE", non_null_count: 10, unique_count: 8 }, 10)
+        assert p_carrier.format != .Currency
+    }
+}
+
+test "filter, sort_desc, typed X order, NULL is_missing, scatter, histogram, and drilldown_point" {
+    provide { duckdb.Native, std.sys.Host } {
+        let ws = Workspace.open("", "", 2)?
+        defer ws.close()
+        ws.db.exec("CREATE TABLE src_t (grp VARCHAR, num_x INTEGER, amt DECIMAL(10,2), note VARCHAR, dt DATE)")?
+        ws.db.exec("INSERT INTO src_t VALUES ('A', 2, 100.00, '50% off', DATE '2026-01-05'), ('B', 10, 200.00, '500 units', DATE '2026-01-12'), ('C', 100, 300.00, 'plain', DATE '2026-02-01'), (NULL, 9, 400.00, NULL, DATE '2026-02-15'), ('(Missing)', 3, 50.00, 'lit', DATE '2026-02-20')")?
+        ws.db.exec("CREATE TABLE tbl_t AS SELECT row_number() OVER () AS _row_ordinal, * FROM src_t")?
+        let meta = build_dataset_meta(ws.db, "ds_t", "t.csv", "", "src_t", "tbl_t", .Csv, ["grp", "num_x", "amt", "note", "dt"], 1)?
+        ws.datasets.push(meta.clone())
+
+        // Exact unique_count <= 100_000
+        assert meta.columns[0].unique_count == 4
+
+        // DECIMAL(10,2) numeric filter, InValues numeric binding, Neq preserving NULL, Contains escaping '%'
+        let f_dec = ws.fetch_rows_filtered(meta.id.clone(), [FilterSpec { column: "amt", op: .Gte, value: "200" }], "", false, 0, 20)?
+        assert f_dec.total_rows == 3
+        let f_in = ws.fetch_rows_filtered(meta.id.clone(), [FilterSpec { column: "amt", op: .InValues, values: ["100"] }], "", false, 0, 20)?
+        assert f_in.total_rows == 1
+        let f_neq = ws.fetch_rows_filtered(meta.id.clone(), [FilterSpec { column: "grp", op: .Neq, value: "A" }], "", false, 0, 20)?
+        assert f_neq.total_rows == 4
+        let f_pct = ws.fetch_rows_filtered(meta.id.clone(), [FilterSpec { column: "note", op: .Contains, value: "50%" }], "", false, 0, 20)?
+        assert f_pct.total_rows == 1
+
+        // Typed X ordering & sort_desc: false
+        let asc_lbl = ws.aggregate(AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "num_x",
+            y_axis_keys: ["amt"],
+            aggregation: .Sum,
+            sort_by: .Label,
+            sort_desc: false,
+            limit: 10,
+        })?
+        assert asc_lbl.points[0].label == "2"
+        assert asc_lbl.points[1].label == "3"
+        assert asc_lbl.points[2].label == "9"
+        assert asc_lbl.points[3].label == "10"
+        assert asc_lbl.points[4].label == "100"
+
+        let asc_val = ws.aggregate(AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "grp",
+            y_axis_keys: ["amt"],
+            aggregation: .Sum,
+            sort_by: .Value,
+            sort_desc: false,
+            limit: 10,
+        })?
+        assert asc_val.points[0].label == "(Missing)"
+        assert !asc_val.points[0].is_missing
+        assert asc_val.points[0].values[0] == 50.0
+        assert asc_val.points[4].is_missing
+        assert asc_val.points[4].values[0] == 400.0
+
+        // Real Scatter populates numeric X coordinates
+        let scat = ws.aggregate(AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "num_x",
+            y_axis_keys: ["amt"],
+            aggregation: .Mean,
+            chart_type: .Scatter,
+            limit: 50,
+        })?
+        assert scat.points.len() == 5
+        match scat.points[0].x_numeric {
+            .Some(xv) => assert xv == 2.0
+            .None => assert false
+        }
+
+        // Real Histogram produces 12 equi-width bins summing to total rows
+        let hist = ws.aggregate(AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "amt",
+            y_axis_keys: [],
+            aggregation: .Count,
+            chart_type: .Histogram,
+        })?
+        assert hist.points.len() == 12
+        let hsum = 0.0
+        for p in hist.points { hsum += p.values[0] }
+        assert hsum == 5.0
+
+        // drilldown_point handles IS NULL, Others, and time-bucketed dates
+        let dd_null = ws.drilldown_point(meta.id.clone(), "grp", "(Missing)", true, false, [], .None, [], 0, 10)?
+        assert dd_null.total_rows == 1
+        assert dd_null.rows[0][2] == "400.00"
+        let dd_others = ws.drilldown_point(meta.id.clone(), "grp", "Others", false, true, ["A", "B"], .None, [], 0, 10)?
+        assert dd_others.total_rows == 3
+        let dd_month = ws.drilldown_point(meta.id.clone(), "dt", "2026-01-01 00:00:00", false, false, [], .Month, [], 0, 10)?
+        assert dd_month.total_rows == 2
+
+        // Reactive KPIs: Mean chart uses Range (not Top Share); filtered KPI updates live
+        let mean_res = ws.aggregate(AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "grp",
+            y_axis_keys: ["amt"],
+            aggregation: .Mean,
+            chart_type: .Bar,
+            limit: 10,
+        })?
+        let kpis = ws.compute_view_kpis(meta.id.clone(), [], mean_res)?
+        assert kpis[1].label == "Range"
+        assert kpis[3].formatted != "100%"
+
+        let filt: Vec<FilterSpec> = [FilterSpec { column: "grp", op: .Eq, value: "A" }]
+        let filt_res = ws.aggregate(AggregateQuery {
+            dataset_id: meta.id.clone(),
+            x_axis_key: "grp",
+            y_axis_keys: ["amt"],
+            aggregation: .Sum,
+            chart_type: .Bar,
+            filters: filt.clone(),
+            limit: 10,
+        })?
+        let kpis_filt = ws.compute_view_kpis(meta.id.clone(), filt, filt_res)?
+        assert kpis_filt[0].label == "Total Amt"
+        assert kpis_filt[0].value == 100.0
+        assert kpis_filt[1].label == "Top Share"
+    }
+}
+
+test "XLSX empty <si/>, 256-col cap, semicolon text, and CSV overwrite/formula guards" {
+    provide { duckdb.Native, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tracer-sec-")?
+        defer { let _ = try tmp.close() }
+
+        // 1. XLSX with empty <si/> and semicolon in string cell
+        let arch = zip.Archive.new()
+        let ss = "<sst><si/><si><t>label</t></si><si><t>note</t></si><si><t>a;b;c</t></si></sst>"
+        let sheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>1</v></c><c r=\"B1\" t=\"s\"><v>2</v></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>0</v></c><c r=\"B2\" t=\"s\"><v>3</v></c></row></sheetData></worksheet>"
+        arch.put("xl/sharedStrings.xml", std.bytes.of_str(ss), .Deflated) catch { _ => assert false }
+        arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet), .Deflated) catch { _ => assert false }
+        let p_xlsx = "${tmp.path()}/semi.xlsx"
+        std.sys.Fs.write(p_xlsx, zip.Archive.to_bytes(arch))?
+
+        let ws = Workspace.open("", tmp.path(), 2)?
+        defer ws.close()
+        let mx = ws.import_file(p_xlsx, ImportSettings {})?
+        assert mx.row_count == 1
+        assert mx.columns.len() == 2
+        let px = ws.fetch_rows(mx.id.clone(), 0, 5)?
+        assert px.rows[0][0] == ""
+        assert px.rows[0][1] == "a;b;c"
+
+        // 2. Malicious >256 column ref rejected without OOM
+        let bad_arch = zip.Archive.new()
+        let bad_sheet = "<worksheet><sheetData><row r=\"1\"><c r=\"ZZZZZ1\"><v>1</v></c></row></sheetData></worksheet>"
+        bad_arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(bad_sheet), .Deflated) catch { _ => assert false }
+        assert (try xlsx_to_csv_bytes(zip.Archive.to_bytes(bad_arch))).is_err()
+
+        // 3. write_csv blocks `..` traversal overwrite and neutralizes CSV formula injection
+        let p_src = "${tmp.path()}/source.csv"
+        std.sys.write_text(p_src, "name,amount\n=SUM(A1),-42.5\n@cmd,10.0\n")?
+        let ms = ws.import_file(p_src, ImportSettings {})?
+        let sub_dir = "${tmp.path()}/sub"
+        std.sys.Fs.create_dir(sub_dir)?
+        let trav = "${sub_dir}/../source.csv"
+        assert (try ws.write_csv(ms.id.clone(), [], trav)).is_err()
+        let link_p = "${tmp.path()}/link_to_source.csv"
+        std.sys.Fs.symlink(p_src, link_p)?
+        assert (try ws.write_csv(ms.id.clone(), [], link_p)).is_err()
+
+        let exported_bytes = ws.export_csv_bytes(ms.id.clone(), [], 100)?
+        let exported_txt = std.text.from_utf8(exported_bytes)?
+        assert exported_txt.contains("'=SUM(A1)")
+        assert exported_txt.contains("'@cmd")
+        assert exported_txt.contains("-42.5")
+
+        let p_out = "${tmp.path()}/safe.csv"
+        ws.write_csv(ms.id.clone(), [], p_out)?
+        let disk_txt = std.text.from_utf8(std.sys.Fs.read(p_out)?)?
+        assert disk_txt.contains("'=SUM(A1)")
+        assert disk_txt.contains("'@cmd")
+        assert disk_txt.contains("-42.5")
+    }
+}
+
+test "build_instant_overview raises temporal limit above 50 and guards completeness rounding" {
+    provide { duckdb.Native, std.sys.Host } {
+        let ws = Workspace.open("", "", 2)?
+        defer ws.close()
+        ws.db.exec("CREATE TABLE src_long AS SELECT DATE '2025-01-01' + CAST(i AS INTEGER) AS d, CAST(i AS DOUBLE) AS val FROM range(120) t(i)")?
+        ws.db.exec("CREATE TABLE tbl_long AS SELECT row_number() OVER () AS _row_ordinal, * FROM src_long")?
+        let m_long = build_dataset_meta(ws.db, "ds_long", "long.csv", "", "src_long", "tbl_long", .Csv, ["d", "val"], 1)?
+        ws.datasets.push(m_long.clone())
+        let ov = ws.build_instant_overview(m_long.id.clone())?
+        assert ov.query.limit == 200
+        assert ov.stats[2].formatted == "2025-04-30"
+
+        // 99.97% completeness (1 missing out of 4000 cells) never rounds to 100%
+        ws.db.exec("CREATE TABLE src_miss AS SELECT i AS a, i AS b, i AS c, CASE WHEN i = 0 THEN NULL ELSE i END AS d FROM range(1000) t(i)")?
+        ws.db.exec("CREATE TABLE tbl_miss AS SELECT row_number() OVER () AS _row_ordinal, * FROM src_miss")?
+        let m_miss = build_dataset_meta(ws.db, "ds_miss", "miss.csv", "", "src_miss", "tbl_miss", .Csv, ["a", "b", "c", "d"], 1)?
+        let comp = make_completeness_stat(m_miss)
+        assert comp.formatted == "99.9%"
+
+        // Leading NULL period skipped; zero baseline shows Change delta (not bogus +0%)
+        ws.db.exec("CREATE TABLE src_zero AS SELECT DATE '2026-01-01' AS d, 0.0 AS val UNION ALL SELECT DATE '2026-01-02', 50.0 UNION ALL SELECT NULL, 99.0")?
+        ws.db.exec("CREATE TABLE tbl_zero AS SELECT row_number() OVER () AS _row_ordinal, * FROM src_zero")?
+        let m_zero = build_dataset_meta(ws.db, "ds_zero", "zero.csv", "", "src_zero", "tbl_zero", .Csv, ["d", "val"], 1)?
+        ws.datasets.push(m_zero.clone())
+        let z_res = ws.aggregate(AggregateQuery {
+            dataset_id: m_zero.id.clone(),
+            x_axis_key: "d",
+            y_axis_keys: ["val"],
+            aggregation: .Sum,
+            chart_type: .Line,
+            sort_by: .Label,
+            sort_desc: false,
+            limit: 10,
+        })?
+        let z_kpis = ws.compute_view_kpis(m_zero.id.clone(), [], z_res)?
+        assert z_kpis[1].label == "Change"
+        assert z_kpis[1].formatted == "+50"
     }
 }

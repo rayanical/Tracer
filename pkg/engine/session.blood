@@ -11,6 +11,7 @@ pub linear struct Workspace {
     pub next_seq: u64
     pub temp_dir: str
     pub query_cache: Map<str, AggregateResult>
+    pub row_count_cache: Map<str, u64>
 }
 
 pub fn Workspace.open(db_path: str, spill_dir: str, threads: u64) -> Workspace needs { duckdb.Native } fails { EngineError } {
@@ -22,7 +23,7 @@ pub fn Workspace.open(db_path: str, spill_dir: str, threads: u64) -> Workspace n
     }) catch {
         e => fail EngineError { message: "Failed to open DuckDB workspace: ${e.message}" }
     }
-    Workspace { db: move db, datasets: [], next_seq: 1, temp_dir: spill_dir.clone(), query_cache: Map.new() }
+    Workspace { db: move db, datasets: [], next_seq: 1, temp_dir: spill_dir.clone(), query_cache: Map.new(), row_count_cache: Map.new() }
 }
 
 pub fn Workspace.close(move ws: Workspace) needs { duckdb.Native } {
@@ -111,6 +112,9 @@ pub fn Workspace.import_file(mut ws: Workspace, path: str, settings: ImportSetti
                 e => fail EngineError { message: "Cannot read XLSX ${path}: ${e}" }
             }
             let csv_bytes = xlsx_to_csv_bytes(raw_bytes)?
+            let report = validate_csv_bytes(csv_bytes, 44u8)?
+            raw_headers = move report.headers
+            let norm = normalize_headers(raw_headers)
             let tmp_csv = if ws.temp_dir.is_empty() {
                 "/tmp/tracer_xlsx_${id}.csv"
             } else {
@@ -119,15 +123,10 @@ pub fn Workspace.import_file(mut ws: Workspace, path: str, settings: ImportSetti
             std.sys.Fs.write(tmp_csv, csv_bytes) catch {
                 e => fail EngineError { message: "Failed staging XLSX CSV: ${e}" }
             }
-            let csv_re = std.sys.Fs.read(tmp_csv) catch { _ => Vec.new<u8>() }
-            let report = validate_csv_bytes(csv_re, 44u8)?
-            raw_headers = move report.headers
-            let norm = normalize_headers(raw_headers)
-            let sql = "CREATE OR REPLACE TABLE ${duckdb.quote_ident(src_tbl)} AS SELECT * FROM read_csv_auto(${duckdb.quote_literal(tmp_csv)}, all_varchar=true, header=true)"
-            let load_res = try ws.db.exec(sql)
-            let _ = try std.sys.Fs.remove(tmp_csv)
-            if move load_res is .Err(e) {
-                fail EngineError { message: "DuckDB XLSX staging load failed: ${e.message}" }
+            defer { let _ = try std.sys.Fs.remove(tmp_csv) }
+            let sql = "CREATE OR REPLACE TABLE ${duckdb.quote_ident(src_tbl)} AS SELECT * FROM read_csv_auto(${duckdb.quote_literal(tmp_csv)}, all_varchar=true, header=true, delim=',')"
+            ws.db.exec(sql) catch {
+                e => fail EngineError { message: "DuckDB XLSX staging load failed: ${e.message}" }
             }
             materialize_typed_from_varchar(ws.db, src_tbl, act_tbl, raw_headers, norm, settings)?
         }
@@ -170,6 +169,7 @@ pub fn Workspace.remove_dataset(mut ws: Workspace, dataset_id: str) -> bool need
     }
     ws.datasets = move remaining
     ws.query_cache.clear()
+    ws.row_count_cache.clear()
     true
 }
 
@@ -235,7 +235,7 @@ priv fn materialize_typed_from_varchar(
             q.push_str("COUNT(${ce}), ")
             q.push_str("COUNT(*) FILTER (WHERE ${ce} IS NOT NULL AND TRY_CAST(${ce} AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST(${ce} AS DOUBLE))), ")
             q.push_str("COUNT(*) FILTER (WHERE ${ce} IS NOT NULL AND TRY_CAST(${ce} AS BIGINT) IS NOT NULL AND NOT contains(${ce}, '.') AND NOT contains(${ce}, 'e') AND NOT contains(${ce}, 'E')), ")
-            q.push_str("COUNT(*) FILTER (WHERE ${ce} IS NOT NULL AND length(${ce}) > 1 AND ((starts_with(${ce}, '0') AND NOT starts_with(${ce}, '0.')) OR starts_with(${ce}, '+0') OR starts_with(${ce}, '-0')))")
+            q.push_str("COUNT(*) FILTER (WHERE ${ce} IS NOT NULL AND regexp_matches(${ce}, '^[+-]?0[0-9]+$'))")
         }
         q.push_str(" FROM ${duckdb.quote_ident(src_tbl)}")
         let pr = db.query(q.to_str() ?? "") catch {
@@ -261,14 +261,19 @@ priv fn materialize_typed_from_varchar(
             } else if !keep_text && n_double == nonnull {
                 sel.push_str(", TRY_CAST(${clean_expr} AS DOUBLE) AS ${qdst}")
             } else if !keep_text && nonnull > 0 {
-                let sres = db.query("SELECT ${clean_expr} FROM ${duckdb.quote_ident(src_tbl)} WHERE ${clean_expr} IS NOT NULL LIMIT 1") catch {
+                let sres = db.query("SELECT DISTINCT ${clean_expr} FROM ${duckdb.quote_ident(src_tbl)} WHERE ${clean_expr} IS NOT NULL LIMIT 16") catch {
                     e => fail EngineError { message: "Sample peek failed: ${e.message}" }
                 }
-                let peek = if sres.row_count() > 0 { sres.get_str(0, 0) } else { "" }
+                let looks_pct = false
+                let looks_curr = false
+                let looks_date = false
+                for sr_i in 0..sres.row_count() {
+                    let peek = sres.get_str(0, sr_i)
+                    if peek.ends_with("%") { looks_pct = true }
+                    if looks_like_currency(peek) { looks_curr = true }
+                    if peek.len() >= 10 && peek.byte(4) == 45u8 && peek.byte(7) == 45u8 { looks_date = true }
+                }
                 sres.close()
-                let looks_pct = peek.ends_with("%")
-                let looks_curr = peek.starts_with("$") || peek.starts_with("€") || peek.starts_with("£") || peek.starts_with("¥") || peek.starts_with("-$")
-                let looks_date = peek.len() >= 10 && peek.byte(4) == 45u8 && peek.byte(7) == 45u8
 
                 if looks_pct {
                     let r2 = db.query("SELECT COUNT(*) FILTER (WHERE ${clean_expr} IS NOT NULL AND regexp_matches(${clean_expr}, '^[+-]?[0-9]+(\\.[0-9]+)?%$')) FROM ${duckdb.quote_ident(src_tbl)}") catch {
@@ -282,14 +287,15 @@ priv fn materialize_typed_from_varchar(
                         sel.push_str(", ${clean_expr} AS ${qdst}")
                     }
                 } else if looks_curr {
-                    let r2 = db.query("SELECT COUNT(*) FILTER (WHERE ${clean_expr} IS NOT NULL AND regexp_matches(${clean_expr}, '^[-+]?[$€£¥][0-9,]+(\\.[0-9]+)?$')), COUNT(DISTINCT regexp_extract(${clean_expr}, '[$€£¥]')) FILTER (WHERE ${clean_expr} IS NOT NULL) FROM ${duckdb.quote_ident(src_tbl)}") catch {
+                    let curr_re = "^([-+]?[$€£¥][0-9]([0-9,]*[0-9])?(\\.[0-9]+)?|\\([$€£¥][0-9]([0-9,]*[0-9])?(\\.[0-9]+)?\\))$"
+                    let r2 = db.query("SELECT COUNT(*) FILTER (WHERE ${clean_expr} IS NOT NULL AND regexp_matches(${clean_expr}, '${curr_re}')), COUNT(DISTINCT regexp_extract(${clean_expr}, '[$€£¥]')) FILTER (WHERE ${clean_expr} IS NOT NULL) FROM ${duckdb.quote_ident(src_tbl)}") catch {
                         e => fail EngineError { message: "Currency probe failed: ${e.message}" }
                     }
                     let n_curr = r2.get_i64(0, 0)
                     let syms = r2.get_i64(1, 0)
                     r2.close()
                     if n_curr == nonnull && syms == 1 {
-                        sel.push_str(", TRY_CAST(regexp_replace(${clean_expr}, '[$€£¥,]', '', 'g') AS DOUBLE) AS ${qdst}")
+                        sel.push_str(", CASE WHEN starts_with(${clean_expr}, '(') AND ends_with(${clean_expr}, ')') THEN -TRY_CAST(regexp_replace(${clean_expr}, '[$€£¥,()]', '', 'g') AS DOUBLE) ELSE TRY_CAST(regexp_replace(${clean_expr}, '[$€£¥,]', '', 'g') AS DOUBLE) END AS ${qdst}")
                     } else {
                         sel.push_str(", ${clean_expr} AS ${qdst}")
                     }
@@ -371,15 +377,16 @@ pub fn build_dataset_meta(
 
     let stat_q = std.bytes.Bytes.with_capacity(4096)
     stat_q.push_str("SELECT ")
+    let uniq_fn = if row_count <= 100_000 { "COUNT(DISTINCT " } else { "APPROX_COUNT_DISTINCT(" }
     for i in 0..col_names.len() {
         if i > 0 { stat_q.push_str(", ") }
         let qk = duckdb.quote_ident(col_names[i])
         let dtype = col_types[i]
         let is_num = is_numeric_duck_type(dtype)
         if is_num {
-            stat_q.push_str("COUNT(${qk}), APPROX_COUNT_DISTINCT(${qk}), MIN(${qk})::DOUBLE, MAX(${qk})::DOUBLE, AVG(${qk})::DOUBLE")
+            stat_q.push_str("COUNT(${qk}), ${uniq_fn}${qk}), MIN(${qk})::DOUBLE, MAX(${qk})::DOUBLE, AVG(${qk})::DOUBLE")
         } else {
-            stat_q.push_str("COUNT(${qk}), APPROX_COUNT_DISTINCT(${qk}), 0.0, 0.0, 0.0")
+            stat_q.push_str("COUNT(${qk}), ${uniq_fn}${qk}), 0.0, 0.0, 0.0")
         }
     }
     stat_q.push_str(" FROM ${duckdb.quote_ident(act_tbl)}")
@@ -407,7 +414,14 @@ pub fn build_dataset_meta(
 
         let off = i * 5
         let non_null = sr.get_i64(off, 0).to_u64()
-        let unique_c = sr.get_i64(off + 1, 0).to_u64()
+        let raw_unique = sr.get_i64(off + 1, 0).to_u64()
+        let unique_c = if raw_unique > non_null {
+            non_null
+        } else if raw_unique > row_count {
+            row_count
+        } else {
+            raw_unique
+        }
         let nmin = sr.get_f64(off + 2, 0)
         let nmax = sr.get_f64(off + 3, 0)
         let nmean = sr.get_f64(off + 4, 0)
@@ -553,9 +567,11 @@ pub fn build_dataset_meta(
     move meta
 }
 
-priv fn is_numeric_duck_type(dtype: str) -> bool {
-    dtype == "BIGINT" || dtype == "UBIGINT" || dtype == "DOUBLE"
-        || dtype == "INTEGER" || dtype == "FLOAT" || dtype == "DECIMAL"
+priv fn looks_like_currency(s: str) -> bool {
+    s.starts_with("$") || s.starts_with("€") || s.starts_with("£") || s.starts_with("¥")
+        || s.starts_with("+$") || s.starts_with("+€") || s.starts_with("+£") || s.starts_with("+¥")
+        || s.starts_with("-$") || s.starts_with("-€") || s.starts_with("-£") || s.starts_with("-¥")
+        || s.starts_with("($") || s.starts_with("(€") || s.starts_with("(£") || s.starts_with("(¥")
 }
 
 /// Find dataset index by ID.
@@ -603,10 +619,10 @@ pub fn build_where_clause(meta: DatasetMeta, filters: [FilterSpec], mut params: 
                 if is_num {
                     let v = std.num.parse_f64(f.value) catch { _ => fail EngineError { message: "Invalid numeric filter value: ${f.value}" } }
                     params.push(.Float(v))
-                    parts.push("${qcol}::DOUBLE != ?")
+                    parts.push("${qcol}::DOUBLE IS DISTINCT FROM ?")
                 } else {
                     params.push(.Str(f.value.clone()))
-                    parts.push("CAST(${qcol} AS VARCHAR) != ?")
+                    parts.push("CAST(${qcol} AS VARCHAR) IS DISTINCT FROM ?")
                 }
             }
             .Gt | .Lt | .Gte | .Lte => {
@@ -627,7 +643,7 @@ pub fn build_where_clause(meta: DatasetMeta, filters: [FilterSpec], mut params: 
             }
             .Contains => {
                 params.push(.Str(f.value.clone()))
-                parts.push("LOWER(CAST(${qcol} AS VARCHAR)) LIKE '%' || LOWER(?) || '%'")
+                parts.push("contains(LOWER(CAST(${qcol} AS VARCHAR)), LOWER(?))")
             }
             .InValues => {
                 if f.values.is_empty() && !f.include_null { continue }
@@ -635,13 +651,24 @@ pub fn build_where_clause(meta: DatasetMeta, filters: [FilterSpec], mut params: 
                 sub.push_str("(")
                 let added = false
                 if !f.values.is_empty() {
-                    sub.push_str("CAST(${qcol} AS VARCHAR) IN (")
-                    for i in 0..f.values.len() {
-                        if i > 0 { sub.push_str(", ") }
-                        sub.push_str("?")
-                        params.push(.Str(f.values[i].clone()))
+                    if is_num {
+                        sub.push_str("${qcol}::DOUBLE IN (")
+                        for i in 0..f.values.len() {
+                            if i > 0 { sub.push_str(", ") }
+                            let v = std.num.parse_f64(f.values[i]) catch { _ => fail EngineError { message: "Invalid numeric filter value: ${f.values[i]}" } }
+                            sub.push_str("?")
+                            params.push(.Float(v))
+                        }
+                        sub.push_str(")")
+                    } else {
+                        sub.push_str("CAST(${qcol} AS VARCHAR) IN (")
+                        for i in 0..f.values.len() {
+                            if i > 0 { sub.push_str(", ") }
+                            sub.push_str("?")
+                            params.push(.Str(f.values[i].clone()))
+                        }
+                        sub.push_str(")")
                     }
-                    sub.push_str(")")
                     added = true
                 }
                 if f.include_null {
@@ -744,7 +771,106 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
     }
     let agg_select = std.text.join(agg_exprs, ", ")
 
-    // 1. Overall-answer chart (no X grouping)
+    // 1. Histogram binning on numeric column (X or Y)
+    if q.chart_type == .Histogram {
+        let hist_col_opt: Option<ColumnProfile> = if !is_overall {
+            match find_column(meta, q.x_axis_key) {
+                .Some(xc) => {
+                    if is_numeric_duck_type(xc.duck_type) {
+                        .Some(xc)
+                    } else if q.y_axis_keys.len() > 0 {
+                        find_column(meta, q.y_axis_keys[0])
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        } else if q.y_axis_keys.len() > 0 {
+            find_column(meta, q.y_axis_keys[0])
+        } else {
+            .None
+        }
+        if hist_col_opt is .Some(hc) && is_numeric_duck_type(hc.duck_type) {
+            let qh = duckdb.quote_ident(hc.key)
+            let h_cond = if where_sql.is_empty() {
+                " WHERE ${qh} IS NOT NULL AND isfinite(${qh}::DOUBLE)"
+            } else {
+                "${where_sql} AND ${qh} IS NOT NULL AND isfinite(${qh}::DOUBLE)"
+            }
+            let mm_sql = "SELECT MIN(${qh}::DOUBLE), MAX(${qh}::DOUBLE), COUNT(*) FROM ${qt}${h_cond}"
+            let mm = ws.db.query_params(mm_sql, params) catch {
+                e => fail EngineError { message: "Histogram bounds failed: ${e.message}" }
+            }
+            let h_count = if mm.row_count() > 0 { mm.get_i64(2, 0).to_u64() } else { 0u64 }
+            let vmin = if h_count > 0 && !mm.is_null(0, 0) { mm.get_f64(0, 0) } else { 0.0 }
+            let vmax = if h_count > 0 && !mm.is_null(1, 0) { mm.get_f64(1, 0) } else { 0.0 }
+            mm.close()
+
+            let h_points: Vec<ChartPoint> = []
+            let exec_sql = mm_sql
+            if h_count > 0 && vmax == vmin {
+                h_points.push(ChartPoint {
+                    label: format_bin_edge(vmin),
+                    values: [h_count.to_f64()],
+                    is_others: false,
+                    is_missing: false,
+                })
+            } else if h_count > 0 && vmax > vmin {
+                let nbins: u64 = 12
+                let step = (vmax - vmin) / nbins.to_f64()
+                let counts: Vec<f64> = []
+                for _ in 0..nbins { counts.push(0.0) }
+                let b_params: Vec<duckdb.Param> = [.Float(vmin), .Float(step)]
+                for p in params { b_params.push(p.clone()) }
+                let b_sql = "SELECT LEAST(GREATEST(CAST(FLOOR((${qh}::DOUBLE - ?) / ?) AS BIGINT), 0), ${nbins - 1}) AS bin_idx, COUNT(*)::DOUBLE AS cnt FROM ${qt}${h_cond} GROUP BY 1 ORDER BY 1 ASC"
+                exec_sql = b_sql.clone()
+                let bres = ws.db.query_params(b_sql, b_params) catch {
+                    e => fail EngineError { message: "Histogram binning failed: ${e.message}" }
+                }
+                for r in 0..bres.row_count() {
+                    let bi = bres.get_i64(0, r)
+                    if bi >= 0 && bi.to_u64() < nbins {
+                        counts[bi.to_u64()] = bres.get_f64(1, r)
+                    }
+                }
+                bres.close()
+                for i in 0..nbins {
+                    let lo = vmin + i.to_f64() * step
+                    let hi = if i + 1 == nbins { vmax } else { vmin + (i + 1).to_f64() * step }
+                    h_points.push(ChartPoint {
+                        label: "${format_bin_edge(lo)}–${format_bin_edge(hi)}",
+                        values: [counts[i]],
+                        is_others: false,
+                        is_missing: false,
+                    })
+                }
+            }
+            let h_title = if !q.title.is_empty() { q.title.clone() } else { "Distribution of ${hc.display_name}" }
+            let hist_out = AggregateResult {
+                dataset_id: meta.id,
+                dataset_version: meta.version,
+                title: h_title,
+                chart_type: .Histogram,
+                aggregation: .Count,
+                is_overall: false,
+                count_rows: true,
+                x_axis_key: hc.key,
+                x_axis_label: hc.display_name,
+                y_axis_keys: ["__row_count__"],
+                y_axis_labels: ["Count"],
+                points: move h_points,
+                total_matched_rows: h_count,
+                sql_executed: exec_sql,
+                warnings: move warnings,
+            }
+            if ws.query_cache.len() >= 64 { ws.query_cache.clear() }
+            let _ = ws.query_cache.insert(cache_key, hist_out.clone())
+            return hist_out
+        }
+    }
+
+    // 2. Overall-answer chart (no X grouping)
     if is_overall {
         let sql = "SELECT 'Overall' AS x_lbl, ${agg_select} FROM ${qt}${where_sql}"
         let res = ws.db.query_params(sql, params) catch {
@@ -781,27 +907,99 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
         return overall_out
     }
 
-    // 2. Grouped aggregation (single-series or multi-series compare_by)
+    // 3. Grouped or Scatter aggregation
     let .Some(xc) = find_column(meta, q.x_axis_key) else {
         fail EngineError { message: "X-axis column '${q.x_axis_key}' not found" }
     }
     let qx = duckdb.quote_ident(xc.key)
-    let is_datetime = xc.duck_type == "DATE" || xc.duck_type == "TIMESTAMP"
+    let is_num_x = is_numeric_duck_type(xc.duck_type)
+    let is_datetime = is_temporal_duck_type(xc.duck_type)
     let eff_bucket = q.time_bucket
     if eff_bucket != .None && !is_datetime {
         fail EngineError { message: "Time bucketing requires a date or timestamp X-axis column" }
     }
-    let x_expr = if is_datetime && eff_bucket != .None {
+
+    // 3a. Real numeric Scatter: deterministic sample of up to 500 non-null (x, y...) pairs
+    if q.chart_type == .Scatter && is_num_x && !count_rows && q.y_axis_keys.len() > 0 {
+        let sample_lim: u64 = if q.limit == 0 || q.limit > 500 { 500u64 } else { q.limit }
+        let y_raw: Vec<str> = []
+        let y_aliases: Vec<str> = []
+        for i in 0..q.y_axis_keys.len() {
+            let qy = duckdb.quote_ident(q.y_axis_keys[i])
+            y_raw.push("${qy}::DOUBLE AS y_${i}")
+            y_aliases.push("y_${i}")
+        }
+        let qy0 = duckdb.quote_ident(q.y_axis_keys[0])
+        let s_cond = if where_sql.is_empty() {
+            " WHERE ${qx} IS NOT NULL AND isfinite(${qx}::DOUBLE) AND ${qy0} IS NOT NULL AND isfinite(${qy0}::DOUBLE)"
+        } else {
+            "${where_sql} AND ${qx} IS NOT NULL AND isfinite(${qx}::DOUBLE) AND ${qy0} IS NOT NULL AND isfinite(${qy0}::DOUBLE)"
+        }
+        let s_sql = "WITH numbered AS (SELECT ${qx}::DOUBLE AS x_val, ${std.text.join(y_raw, ", ")}, row_number() OVER (ORDER BY _row_ordinal ASC) AS rn, COUNT(*) OVER () AS tot FROM ${qt}${s_cond}) SELECT x_val, ${std.text.join(y_aliases, ", ")} FROM numbered WHERE tot <= ${sample_lim} OR (rn * ${sample_lim}) / tot != ((rn - 1) * ${sample_lim}) / tot ORDER BY rn ASC LIMIT ${sample_lim}"
+        let sres = ws.db.query_params(s_sql, params) catch {
+            e => fail EngineError { message: "Scatter sampling failed: ${e.message}" }
+        }
+        defer sres.close()
+        let spoints: Vec<ChartPoint> = []
+        for r in 0..sres.row_count() {
+            let xv = sres.get_f64(0, r)
+            let vals: Vec<f64> = []
+            for c in 0..q.y_axis_keys.len() {
+                vals.push(if !sres.is_null(c + 1, r) { sres.get_f64(c + 1, r) } else { 0.0 })
+            }
+            spoints.push(ChartPoint {
+                label: sres.get_str(0, r),
+                values: move vals,
+                is_others: false,
+                is_missing: false,
+                x_numeric: .Some(xv),
+            })
+        }
+        let s_title = if !q.title.is_empty() { q.title.clone() } else { "${y_labels[0]} vs ${xc.display_name}" }
+        let scatter_out = AggregateResult {
+            dataset_id: meta.id,
+            dataset_version: meta.version,
+            title: s_title,
+            chart_type: .Scatter,
+            aggregation: q.aggregation,
+            is_overall: false,
+            count_rows: false,
+            x_axis_key: xc.key,
+            x_axis_label: xc.display_name,
+            y_axis_keys: q.y_axis_keys.clone(),
+            y_axis_labels: move y_labels,
+            series_labels: if q.y_axis_keys.len() > 1 {
+                let sl: Vec<str> = []
+                for yk in q.y_axis_keys {
+                    if find_column(meta, yk) is .Some(yc) { sl.push(yc.display_name.clone()) }
+                }
+                move sl
+            } else {
+                []
+            },
+            points: move spoints,
+            total_matched_rows: matched_rows,
+            sql_executed: s_sql,
+            warnings: move warnings,
+        }
+        if ws.query_cache.len() >= 64 { ws.query_cache.clear() }
+        let _ = ws.query_cache.insert(cache_key, scatter_out.clone())
+        return scatter_out
+    }
+
+    let group_expr = if is_datetime && eff_bucket != .None {
         let unit = match eff_bucket {
             .Year => "year"
             .Month => "month"
             .Week => "week"
             _ => "day"
         }
-        "CAST(DATE_TRUNC('${unit}', ${qx}) AS VARCHAR)"
+        "DATE_TRUNC('${unit}', ${qx})"
     } else {
-        "COALESCE(CAST(${qx} AS VARCHAR), '(Missing)')"
+        qx.clone()
     }
+    let x_expr = "COALESCE(CAST(${group_expr} AS VARCHAR), '(Missing)')"
+    let x_is_null_expr = "(${group_expr} IS NULL)"
 
     let eff_limit = if q.limit == 0 || q.limit > 500 {
         warnings.push("Chart results capped at 500 groups")
@@ -810,7 +1008,10 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
         q.limit
     }
 
-    // 2a. Multi-series comparison (`compare_by`)
+    let val_dir = if q.sort_desc { "DESC NULLS LAST" } else { "ASC NULLS LAST" }
+    let lbl_dir = if q.sort_desc { "DESC NULLS LAST" } else { "ASC NULLS LAST" }
+
+    // 3b. Multi-series comparison (`compare_by`)
     if !q.compare_by.is_empty() {
         let .Some(cc) = find_column(meta, q.compare_by) else {
             fail EngineError { message: "Comparison column '${q.compare_by}' not found" }
@@ -847,12 +1048,11 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
             for p in params {
                 pivot_params.push(p.clone())
             }
-            let pivot_order = if q.sort_by == .Label || is_datetime || xc.role == .Temporal {
-                "x_lbl ASC"
-            } else {
-                "s_0 DESC NULLS LAST, x_lbl ASC"
+            let pivot_order = match q.sort_by {
+                .Label => "x_ord ${lbl_dir}, x_lbl ASC"
+                .Value => "s_0 ${val_dir}, x_ord ASC NULLS LAST, x_lbl ASC"
             }
-            let pivot_sql = "SELECT ${x_expr} AS x_lbl, ${std.text.join(sel_parts, ", ")} FROM ${qt}${where_sql} GROUP BY 1 ORDER BY ${pivot_order} LIMIT ${eff_limit}"
+            let pivot_sql = "SELECT ${x_expr} AS x_lbl, ${x_is_null_expr} AS x_is_null, ${group_expr} AS x_ord, ${std.text.join(sel_parts, ", ")} FROM ${qt}${where_sql} GROUP BY ${group_expr} ORDER BY ${pivot_order} LIMIT ${eff_limit}"
             let pres = ws.db.query_params(pivot_sql, pivot_params) catch {
                 e => fail EngineError { message: "Multi-series aggregation failed: ${e.message}" }
             }
@@ -861,11 +1061,12 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
             let points: Vec<ChartPoint> = []
             for r in 0..pres.row_count() {
                 let lbl = pres.get_str(0, r)
+                let is_miss = pres.get_i64(1, r) != 0
                 let vals: Vec<f64> = []
                 for c in 0..series_labels.len() {
-                    vals.push(if !pres.is_null(c + 1, r) { pres.get_f64(c + 1, r) } else { 0.0 })
+                    vals.push(if !pres.is_null(c + 3, r) { pres.get_f64(c + 3, r) } else { 0.0 })
                 }
-                points.push(ChartPoint { label: move lbl, values: move vals, is_others: false })
+                points.push(ChartPoint { label: move lbl, values: move vals, is_others: false, is_missing: is_miss })
             }
 
             let title = if !q.title.is_empty() {
@@ -898,13 +1099,13 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
         }
     }
 
-    // 2b. Standard grouped aggregation
+    // 3c. Standard grouped aggregation with typed X ordering & SQL NULL fidelity
     let order_clause = match q.sort_by {
-        .Value => "m_0 DESC NULLS LAST, x_lbl ASC"
-        .Label => "x_lbl ASC"
+        .Value => "m_0 ${val_dir}, x_ord ASC NULLS LAST, x_lbl ASC"
+        .Label => "x_ord ${lbl_dir}, x_lbl ASC"
     }
 
-    let base_sql = "SELECT ${x_expr} AS x_lbl, ${agg_select} FROM ${qt}${where_sql} GROUP BY 1 ORDER BY ${order_clause}"
+    let base_sql = "SELECT ${x_expr} AS x_lbl, ${x_is_null_expr} AS x_is_null, ${group_expr} AS x_ord, ${agg_select} FROM ${qt}${where_sql} GROUP BY ${group_expr} ORDER BY ${order_clause}"
     let res = ws.db.query_params("${base_sql} LIMIT ${eff_limit + 1}", params) catch {
         e => fail EngineError { message: "Grouped aggregation failed: ${e.message}" }
     }
@@ -915,14 +1116,22 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
 
     let points: Vec<ChartPoint> = []
     let kept_labels: Vec<str> = []
+    let kept_non_null: Vec<str> = []
+    let kept_has_missing = false
     for r in 0..keep_n {
         let lbl = res.get_str(0, r)
+        let is_miss = res.get_i64(1, r) != 0
         kept_labels.push(lbl.clone())
+        if is_miss {
+            kept_has_missing = true
+        } else {
+            kept_non_null.push(lbl.clone())
+        }
         let vals: Vec<f64> = []
         for c in 0..ncols {
-            vals.push(if !res.is_null(c + 1, r) { res.get_f64(c + 1, r) } else { 0.0 })
+            vals.push(if !res.is_null(c + 3, r) { res.get_f64(c + 3, r) } else { 0.0 })
         }
-        points.push(ChartPoint { label: move lbl, values: move vals, is_others: false })
+        points.push(ChartPoint { label: move lbl, values: move vals, is_others: false, is_missing: is_miss })
     }
     res.close()
 
@@ -930,16 +1139,30 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
     if has_tail {
         others_lbl = choose_others_label(kept_labels)
         let tail_params = params.clone()
-        let ph = std.bytes.Bytes.new()
-        for i in 0..kept_labels.len() {
-            if i > 0 { ph.push_str(", ") }
-            ph.push_str("?")
-            tail_params.push(.Str(kept_labels[i].clone()))
+        let tail_clauses: Vec<str> = []
+        if kept_has_missing {
+            tail_clauses.push("${group_expr} IS NOT NULL")
         }
-        let cond = if where_sql.is_empty() {
-            " WHERE ${x_expr} NOT IN (${ph.to_str() ?? ""})"
+        if !kept_non_null.is_empty() {
+            let ph = std.bytes.Bytes.new()
+            for i in 0..kept_non_null.len() {
+                if i > 0 { ph.push_str(", ") }
+                ph.push_str("?")
+                tail_params.push(.Str(kept_non_null[i].clone()))
+            }
+            if kept_has_missing {
+                tail_clauses.push("CAST(${group_expr} AS VARCHAR) NOT IN (${ph.to_str() ?? ""})")
+            } else {
+                tail_clauses.push("(${group_expr} IS NULL OR CAST(${group_expr} AS VARCHAR) NOT IN (${ph.to_str() ?? ""}))")
+            }
+        }
+        let extra = std.text.join(tail_clauses, " AND ")
+        let cond = if extra.is_empty() {
+            where_sql.clone()
+        } else if where_sql.is_empty() {
+            " WHERE ${extra}"
         } else {
-            "${where_sql} AND ${x_expr} NOT IN (${ph.to_str() ?? ""})"
+            "${where_sql} AND ${extra}"
         }
         let tail_sql = "SELECT ${agg_select} FROM ${qt}${cond}"
         let tres = ws.db.query_params(tail_sql, tail_params) catch {
@@ -950,7 +1173,7 @@ pub fn Workspace.aggregate(mut ws: Workspace, q: AggregateQuery) -> AggregateRes
             tvals.push(if tres.row_count() > 0 && !tres.is_null(c, 0) { tres.get_f64(c, 0) } else { 0.0 })
         }
         tres.close()
-        points.push(ChartPoint { label: others_lbl.clone(), values: move tvals, is_others: true })
+        points.push(ChartPoint { label: others_lbl.clone(), values: move tvals, is_others: true, is_missing: false })
     }
 
     let title = if !q.title.is_empty() {
@@ -1021,10 +1244,14 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
     let metrics: Vec<ColumnProfile> = []
     let temps: Vec<ColumnProfile> = []
     let cats: Vec<ColumnProfile> = []
+    // Prefer additive Currency automatic measures (e.g. order_amount/revenue/mrr) before plain Numeric
     for c in meta.columns {
-        if c.automatic_measure { metrics.push(c.clone()) }
-        else if c.role == .Temporal { temps.push(c.clone()) }
-        else if c.role == .Categorical && c.unique_count >= 2 && c.unique_count <= 50 { cats.push(c.clone()) }
+        if c.automatic_measure && c.format == .Currency && c.preferred_agg == .Sum { metrics.push(c.clone()) }
+    }
+    for c in meta.columns {
+        if c.automatic_measure && !(c.format == .Currency && c.preferred_agg == .Sum) { metrics.push(c.clone()) }
+        else if !c.automatic_measure && c.role == .Temporal { temps.push(c.clone()) }
+        else if !c.automatic_measure && c.role == .Categorical && c.unique_count >= 2 && c.unique_count <= 50 { cats.push(c.clone()) }
     }
 
     // 1. Pick the single best lead chart
@@ -1038,8 +1265,9 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
             y_axis_keys: [m.key.clone()],
             aggregation: agg,
             chart_type: .Line,
-            limit: 50,
+            limit: 200,
             sort_by: .Label,
+            sort_desc: false,
             group_others: false,
             title: "${agg_label(agg)} ${m.display_name} over ${t.display_name}",
         }
@@ -1055,6 +1283,7 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
             chart_type: .Bar,
             limit: 12,
             sort_by: .Value,
+            sort_desc: true,
             group_others: false,
             title: "${agg_label(agg)} ${m.display_name} by ${cat.display_name}",
         }
@@ -1067,8 +1296,9 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
             y_axis_keys: [m1.key.clone()],
             aggregation: .Mean,
             chart_type: .Scatter,
-            limit: 100,
+            limit: 500,
             sort_by: .Label,
+            sort_desc: false,
             group_others: false,
             title: "${m1.display_name} vs ${m0.display_name}",
         }
@@ -1082,6 +1312,7 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
             chart_type: .Bar,
             limit: 12,
             sort_by: .Value,
+            sort_desc: true,
             group_others: false,
             title: "Count by ${cat.display_name}",
         }
@@ -1096,205 +1327,19 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
         .Err(_) => .None
     }
 
-    // 3. Build 4 executive QuickStats tailored to the lead chart shape
-    let stats: Vec<QuickStat> = []
-    let total_cells = meta.row_count * meta.columns.len()
-    let comp_pct = if total_cells == 0 {
-        100.0
-    } else {
-        (total_cells - meta.health.missing_cells).to_f64() * 100.0 / total_cells.to_f64()
-    }
-    let comp_formatted = if meta.health.missing_cells == 0 {
-        "100%"
-    } else {
-        "${format_one_decimal(comp_pct)}%"
-    }
-    let comp_sublabel = "${meta.health.missing_cells} missing"
-
-    let is_temporal_ov = query.chart_type == .Line && metrics.len() > 0 && agg_opt is .Some(res) && res.points.len() >= 2 && !res.is_overall
-    let is_cat_ov = query.chart_type == .Bar && metrics.len() > 0 && agg_opt is .Some(res) && res.points.len() > 0 && !res.is_overall
-
-    if is_temporal_ov {
-        let .Some(res) = agg_opt else { fail EngineError { message: "unreachable" } }
-        let m = metrics[0]
-        let mval = if m.preferred_agg == .Sum {
-            m.numeric_mean * m.non_null_count.to_f64()
-        } else {
-            m.numeric_mean
-        }
-        let mlbl = if m.preferred_agg == .Sum {
-            "Total ${m.display_name}"
-        } else {
-            "Avg ${m.display_name}"
-        }
-        stats.push(QuickStat {
-            label: mlbl,
-            value: mval,
-            formatted: format_stat_number(mval, m.format),
-            format: m.format,
-            sublabel: "${meta.row_count} rows",
-        })
-
-        let first = res.points[0]
-        let last = res.points[res.points.len() - 1]
-        let v0 = if first.values.len() > 0 { first.values[0] } else { 0.0 }
-        let v1 = if last.values.len() > 0 { last.values[0] } else { 0.0 }
-        let growth_pct = if v0 != 0.0 {
-            (v1 - v0) * 100.0 / (if v0 < 0.0 { -v0 } else { v0 })
-        } else {
-            0.0
-        }
-        let g_sign = if growth_pct >= 0.0 { "+" } else { "" }
-        stats.push(QuickStat {
-            label: "Growth",
-            value: growth_pct,
-            formatted: "${g_sign}${format_one_decimal(growth_pct)}%",
-            format: .Percentage,
-            sublabel: "${first.label}–${last.label}",
-            is_accent: true,
-        })
-
-        let best_idx: u64 = 0
-        let best_val = if res.points[0].values.len() > 0 { res.points[0].values[0] } else { 0.0 }
-        for i in 1..res.points.len() {
-            let v = if res.points[i].values.len() > 0 { res.points[i].values[0] } else { 0.0 }
-            if v > best_val {
-                best_val = v
-                best_idx = i
-            }
-        }
-        let pfmt = if !res.count_rows { m.format } else { ColumnFormat.Number }
-        stats.push(QuickStat {
-            label: "Peak ${res.x_axis_label}",
-            value: best_val,
-            formatted: res.points[best_idx].label.clone(),
-            format: .General,
-            sublabel: format_stat_number(best_val, pfmt),
-        })
-
-        stats.push(QuickStat {
-            label: "Completeness",
-            value: comp_pct,
-            formatted: comp_formatted,
-            format: .Percentage,
-            sublabel: comp_sublabel,
-        })
-    } else if is_cat_ov {
-        let .Some(res) = agg_opt else { fail EngineError { message: "unreachable" } }
-        let m = metrics[0]
-        let mval = if m.preferred_agg == .Sum {
-            m.numeric_mean * m.non_null_count.to_f64()
-        } else {
-            m.numeric_mean
-        }
-        let mlbl = if m.preferred_agg == .Sum {
-            "Total ${m.display_name}"
-        } else {
-            "Avg ${m.display_name}"
-        }
-        stats.push(QuickStat {
-            label: mlbl,
-            value: mval,
-            formatted: format_stat_number(mval, m.format),
-            format: m.format,
-            sublabel: "${meta.row_count} rows",
-        })
-
-        let best_idx: u64 = 0
-        let best_val = if res.points[0].values.len() > 0 { res.points[0].values[0] } else { 0.0 }
-        let sum_pts = 0.0
-        for i in 0..res.points.len() {
-            let v = if res.points[i].values.len() > 0 { res.points[i].values[0] } else { 0.0 }
-            if v > 0.0 { sum_pts += v }
-            if v > best_val {
-                best_val = v
-                best_idx = i
-            }
-        }
-        let share_pct = if sum_pts > 0.0 { best_val * 100.0 / sum_pts } else { 0.0 }
-        let best_lbl = res.points[best_idx].label.clone()
-        stats.push(QuickStat {
-            label: "Top Share",
-            value: share_pct,
-            formatted: "${format_one_decimal(share_pct)}%",
-            format: .Percentage,
-            sublabel: best_lbl.clone(),
-            is_accent: true,
-        })
-
-        let pfmt = if !res.count_rows { m.format } else { ColumnFormat.Number }
-        stats.push(QuickStat {
-            label: "Peak ${res.x_axis_label}",
-            value: best_val,
-            formatted: best_lbl,
-            format: .General,
-            sublabel: format_stat_number(best_val, pfmt),
-        })
-
-        stats.push(QuickStat {
-            label: "Completeness",
-            value: comp_pct,
-            formatted: comp_formatted,
-            format: .Percentage,
-            sublabel: comp_sublabel,
-        })
-    } else {
-        stats.push(QuickStat {
-            label: "Rows",
-            value: meta.row_count.to_f64(),
-            formatted: format_stat_number(meta.row_count.to_f64(), .Number),
-            format: .Number,
-            sublabel: "${meta.columns.len()} columns",
-        })
-
-        if metrics.len() > 0 {
-            let m = metrics[0]
-            let mval = if m.preferred_agg == .Sum {
-                m.numeric_mean * m.non_null_count.to_f64()
-            } else {
-                m.numeric_mean
-            }
-            let mlbl = if m.preferred_agg == .Sum {
-                "Total ${m.display_name}"
-            } else {
-                "Avg ${m.display_name}"
-            }
-            stats.push(QuickStat {
-                label: mlbl,
-                value: mval,
-                formatted: format_stat_number(mval, m.format),
-                format: m.format,
-                sublabel: "${format_stat_number(m.numeric_min, m.format)}–${format_stat_number(m.numeric_max, m.format)}",
-            })
-        }
-
-        if agg_opt is .Some(res) && res.points.len() > 0 && !res.is_overall {
-            let best_idx: u64 = 0
-            let best_val = if res.points[0].values.len() > 0 { res.points[0].values[0] } else { 0.0 }
-            for i in 1..res.points.len() {
-                let v = if res.points[i].values.len() > 0 { res.points[i].values[0] } else { 0.0 }
-                if v > best_val {
-                    best_val = v
-                    best_idx = i
-                }
-            }
-            let pfmt = if metrics.len() > 0 && !res.count_rows { metrics[0].format } else { ColumnFormat.Number }
-            stats.push(QuickStat {
-                label: "Peak ${res.x_axis_label}",
-                value: best_val,
-                formatted: res.points[best_idx].label.clone(),
-                format: .General,
-                sublabel: format_stat_number(best_val, pfmt),
-            })
-        }
-
-        stats.push(QuickStat {
-            label: "Completeness",
-            value: comp_pct,
-            formatted: comp_formatted,
-            format: .Percentage,
-            sublabel: comp_sublabel,
-        })
+    // 3. Build 4 executive QuickStats via shared reactive KPI engine
+    let stats: Vec<QuickStat> = match agg_opt {
+        .Some(res) => ws.compute_view_kpis(meta.id, [], res)?
+        .None => [
+            QuickStat {
+                label: "Rows",
+                value: meta.row_count.to_f64(),
+                formatted: format_stat_number(meta.row_count.to_f64(), .Number),
+                format: .Number,
+                sublabel: "${meta.columns.len()} columns",
+            },
+            make_completeness_stat(meta),
+        ]
     }
 
     // 4. Derive 1 concrete data-backed headline takeaway
@@ -1338,6 +1383,281 @@ pub fn Workspace.build_instant_overview(mut ws: Workspace, dataset_id: str) -> I
     }
 }
 
+priv fn make_completeness_stat(meta: DatasetMeta) -> QuickStat {
+    let total_cells = meta.row_count * meta.columns.len()
+    let comp_pct = if total_cells == 0 {
+        100.0
+    } else {
+        (total_cells - meta.health.missing_cells).to_f64() * 100.0 / total_cells.to_f64()
+    }
+    let comp_formatted = if meta.health.missing_cells == 0 {
+        "100%"
+    } else {
+        let f = format_one_decimal(comp_pct)
+        if f == "100" { "99.9%" } else { "${f}%" }
+    }
+    QuickStat {
+        label: "Completeness",
+        value: comp_pct,
+        formatted: comp_formatted,
+        format: .Percentage,
+        sublabel: "${meta.health.missing_cells} missing",
+    }
+}
+
+priv fn format_bin_edge(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let sign = if neg && av >= 0.05 { "-" } else { "" }
+    if av >= 1_000_000_000.0 {
+        return "${sign}${format_one_decimal(av / 1_000_000_000.0)}B"
+    }
+    if av >= 1_000_000.0 {
+        return "${sign}${format_one_decimal(av / 1_000_000.0)}M"
+    }
+    if av >= 10_000.0 {
+        return "${sign}${format_one_decimal(av / 1_000.0)}K"
+    }
+    if av >= 100.0 || (av - av.to_i64().to_f64()).abs() < 0.05 {
+        let rounded = (av + 0.5).to_i64()
+        return "${sign}${rounded}"
+    }
+    "${sign}${format_one_decimal(av)}"
+}
+
+/// Compute 4 live, accurate executive KPIs matching whatever chart, measure,
+/// aggregation, and filters the user is currently viewing.
+pub fn Workspace.compute_view_kpis(
+    mut ws: Workspace,
+    dataset_id: str,
+    filters: [FilterSpec],
+    res: AggregateResult,
+) -> Vec<QuickStat> needs { duckdb.Native } fails { EngineError } {
+    let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
+        fail EngineError { message: "Dataset not found: ${dataset_id}" }
+    }
+    let meta = ws.datasets[idx].clone()
+    let qt = duckdb.quote_ident(meta.active_table)
+    let params: Vec<duckdb.Param> = []
+    let where_sql = build_where_clause(meta, filters, mut params)?
+
+    let primary_col: Option<ColumnProfile> = if !res.count_rows && res.y_axis_keys.len() > 0 && res.y_axis_keys[0] != "__row_count__" {
+        find_column(meta, res.y_axis_keys[0])
+    } else {
+        .None
+    }
+    let pfmt = match primary_col {
+        .Some(c) => if res.aggregation == .Count { ColumnFormat.Number } else { c.format }
+        .None => ColumnFormat.Number
+    }
+
+    let stats: Vec<QuickStat> = []
+
+    // 1. Primary aggregate stat computed over exact filtered source rows
+    if primary_col is .Some(m) {
+        let qy = duckdb.quote_ident(m.key)
+        let expr = if res.aggregation == .Count {
+            "COUNT(${qy})::DOUBLE"
+        } else {
+            "${agg_sql_fn(res.aggregation)}(${qy}::DOUBLE)::DOUBLE"
+        }
+        let mr = ws.db.query_params("SELECT ${expr} FROM ${qt}${where_sql}", params) catch {
+            e => fail EngineError { message: "KPI primary metric failed: ${e.message}" }
+        }
+        let mval = if mr.row_count() > 0 && !mr.is_null(0, 0) { mr.get_f64(0, 0) } else { 0.0 }
+        mr.close()
+        let prefix_lbl = match res.aggregation {
+            .Sum => "Total"
+            .Mean => "Avg"
+            .Median => "Median"
+            .Count => "Count"
+            .Min => "Min"
+            .Max => "Max"
+        }
+        stats.push(QuickStat {
+            label: "${prefix_lbl} ${m.display_name}",
+            value: mval,
+            formatted: format_stat_number(mval, pfmt),
+            format: pfmt,
+            sublabel: "${res.total_matched_rows} rows",
+        })
+    } else {
+        stats.push(QuickStat {
+            label: "Rows",
+            value: res.total_matched_rows.to_f64(),
+            formatted: format_stat_number(res.total_matched_rows.to_f64(), .Number),
+            format: .Number,
+            sublabel: "${meta.columns.len()} columns",
+        })
+    }
+
+    // Collect non-missing points with values
+    let valid_idxs: Vec<u64> = []
+    for i in 0..res.points.len() {
+        if !res.points[i].is_missing && res.points[i].values.len() > 0 {
+            valid_idxs.push(i)
+        }
+    }
+
+    // Peak index (skip `Others` when concrete categories exist)
+    let peak_idx: Option<u64> = .None
+    let peak_val = 0.0
+    for i in 0..res.points.len() {
+        let p = res.points[i]
+        if p.values.is_empty() || p.is_others { continue }
+        let v = p.values[0]
+        if peak_idx is .None || v > peak_val {
+            peak_idx = .Some(i)
+            peak_val = v
+        }
+    }
+    if peak_idx is .None {
+        for i in 0..res.points.len() {
+            if res.points[i].values.is_empty() { continue }
+            let v = res.points[i].values[0]
+            if peak_idx is .None || v > peak_val {
+                peak_idx = .Some(i)
+                peak_val = v
+            }
+        }
+    }
+
+    // 2. Shape-aware second KPI
+    let is_temporal_line = (res.chart_type == .Line || res.chart_type == .Area) && valid_idxs.len() >= 2 && !res.is_overall
+    let is_cat_chart = (res.chart_type == .Bar || res.chart_type == .Pie) && res.points.len() > 0 && !res.is_overall
+    if is_temporal_line {
+        let first = res.points[valid_idxs[0]]
+        let last = res.points[valid_idxs[valid_idxs.len() - 1]]
+        let v0 = first.values[0]
+        let v1 = last.values[0]
+        if v0 != 0.0 {
+            let growth_pct = (v1 - v0) * 100.0 / (if v0 < 0.0 { -v0 } else { v0 })
+            let g_sign = if growth_pct >= 0.0 { "+" } else { "" }
+            stats.push(QuickStat {
+                label: "Growth",
+                value: growth_pct,
+                formatted: "${g_sign}${format_one_decimal(growth_pct)}%",
+                format: .Percentage,
+                sublabel: "${first.label}–${last.label}",
+                is_accent: true,
+            })
+        } else {
+            let delta = v1 - v0
+            let d_sign = if delta > 0.0 { "+" } else { "" }
+            stats.push(QuickStat {
+                label: "Change",
+                value: delta,
+                formatted: "${d_sign}${format_stat_number(delta, pfmt)}",
+                format: pfmt,
+                sublabel: "${first.label}–${last.label}",
+                is_accent: true,
+            })
+        }
+    } else if is_cat_chart && (res.aggregation == .Sum || res.aggregation == .Count) {
+        let sum_pts = 0.0
+        for p in res.points {
+            if p.values.len() > 0 && p.values[0] > 0.0 { sum_pts += p.values[0] }
+        }
+        let share_pct = if sum_pts > 0.0 && peak_idx is .Some(_) { peak_val * 100.0 / sum_pts } else { 0.0 }
+        let best_lbl = match peak_idx {
+            .Some(pi) => res.points[pi].label.clone()
+            .None => ""
+        }
+        stats.push(QuickStat {
+            label: "Top Share",
+            value: share_pct,
+            formatted: "${format_one_decimal(share_pct)}%",
+            format: .Percentage,
+            sublabel: best_lbl,
+            is_accent: true,
+        })
+    } else if res.points.len() > 0 && !res.is_overall {
+        let min_v = 0.0
+        let max_v = 0.0
+        let sum_v = 0.0
+        let cnt_v: u64 = 0
+        for p in res.points {
+            if p.values.is_empty() { continue }
+            let v = p.values[0]
+            if cnt_v == 0 || v < min_v { min_v = v }
+            if cnt_v == 0 || v > max_v { max_v = v }
+            sum_v += v
+            cnt_v += 1
+        }
+        let avg_v = if cnt_v > 0 { sum_v / cnt_v.to_f64() } else { 0.0 }
+        if res.chart_type == .Histogram {
+            stats.push(QuickStat {
+                label: "Bins",
+                value: res.points.len().to_f64(),
+                formatted: "${res.points.len()}",
+                format: .Number,
+                sublabel: "${res.total_matched_rows} values",
+                is_accent: true,
+            })
+        } else {
+            stats.push(QuickStat {
+                label: "Range",
+                value: max_v - min_v,
+                formatted: "${format_stat_number(min_v, pfmt)}–${format_stat_number(max_v, pfmt)}",
+                format: .General,
+                sublabel: "avg ${format_stat_number(avg_v, pfmt)}",
+                is_accent: true,
+            })
+        }
+    } else {
+        stats.push(QuickStat {
+            label: "Groups",
+            value: res.points.len().to_f64(),
+            formatted: "${res.points.len()}",
+            format: .Number,
+            sublabel: "${meta.columns.len()} columns",
+            is_accent: true,
+        })
+    }
+
+    // 3. Peak group/period
+    if !res.is_overall && peak_idx is .Some(pi) {
+        stats.push(QuickStat {
+            label: "Peak ${res.x_axis_label}",
+            value: peak_val,
+            formatted: res.points[pi].label.clone(),
+            format: .General,
+            sublabel: format_stat_number(peak_val, pfmt),
+        })
+    } else {
+        stats.push(QuickStat {
+            label: "Columns",
+            value: meta.columns.len().to_f64(),
+            formatted: "${meta.columns.len()}",
+            format: .Number,
+            sublabel: "${meta.row_count} total rows",
+        })
+    }
+
+    // 4. Completeness
+    stats.push(make_completeness_stat(meta))
+    move stats
+}
+
+/// Derive a single data-backed headline takeaway for any live chart result.
+pub fn summarize_chart_headline(meta: DatasetMeta, query: AggregateQuery, res: AggregateResult) -> str {
+    let metrics: Vec<ColumnProfile> = []
+    if !query.y_axis_keys.is_empty() {
+        for c in meta.columns {
+            if c.key == query.y_axis_keys[0] {
+                metrics.push(c.clone())
+                break
+            }
+        }
+    }
+    for c in meta.columns {
+        if c.automatic_measure && (metrics.is_empty() || c.key != metrics[0].key) {
+            metrics.push(c.clone())
+        }
+    }
+    derive_headline_insight(meta, query, .Some(res.clone()), metrics)
+}
+
 priv fn derive_headline_insight(
     meta: DatasetMeta,
     query: AggregateQuery,
@@ -1354,42 +1674,67 @@ priv fn derive_headline_insight(
 
     let y_name = if res.y_axis_labels.len() > 0 { res.y_axis_labels[0] } else { "Rows" }
 
-    if query.chart_type == .Line && res.points.len() >= 2 {
-        let first = res.points[0]
-        let last = res.points[res.points.len() - 1]
-        let v0 = if first.values.len() > 0 { first.values[0] } else { 0.0 }
-        let v1 = if last.values.len() > 0 { last.values[0] } else { 0.0 }
-        let dir = if v1 > v0 { "rose" } else if v1 < v0 { "fell" } else { "held steady" }
-        let delta_str = if v0 != 0.0 {
-            let pct = (v1 - v0) * 100.0 / (if v0 < 0.0 { -v0 } else { v0 })
-            let sign = if pct > 0.0 { "+" } else { "" }
-            " (${sign}${format_one_decimal(pct)}%)"
-        } else {
-            ""
+    if (query.chart_type == .Line || query.chart_type == .Area) && res.points.len() >= 2 {
+        let valid_idxs: Vec<u64> = []
+        for i in 0..res.points.len() {
+            if !res.points[i].is_missing && res.points[i].values.len() > 0 {
+                valid_idxs.push(i)
+            }
         }
-        return "${agg_label(res.aggregation)} ${y_name} ${dir} from ${format_stat_number(v0, pfmt)} to ${format_stat_number(v1, pfmt)}${delta_str} across ${first.label}–${last.label}."
+        if valid_idxs.len() >= 2 {
+            let first = res.points[valid_idxs[0]]
+            let last = res.points[valid_idxs[valid_idxs.len() - 1]]
+            let v0 = first.values[0]
+            let v1 = last.values[0]
+            let dir = if v1 > v0 { "rose" } else if v1 < v0 { "fell" } else { "held steady" }
+            let delta_str = if v0 != 0.0 {
+                let pct = (v1 - v0) * 100.0 / (if v0 < 0.0 { -v0 } else { v0 })
+                let sign = if pct > 0.0 { "+" } else { "" }
+                " (${sign}${format_one_decimal(pct)}%)"
+            } else {
+                ""
+            }
+            return "${agg_label(res.aggregation)} ${y_name} ${dir} from ${format_stat_number(v0, pfmt)} to ${format_stat_number(v1, pfmt)}${delta_str} across ${first.label}–${last.label}."
+        }
     }
 
-    if (query.chart_type == .Bar || query.chart_type == .Pie) && res.points.len() >= 2 {
-        let top = res.points[0]
-        let last = res.points[res.points.len() - 1]
-        let tv = if top.values.len() > 0 { top.values[0] } else { 0.0 }
-        let lv = if last.values.len() > 0 { last.values[0] } else { 0.0 }
-        if res.aggregation == .Sum || res.aggregation == .Count {
-            let total = 0.0
-            for p in res.points {
-                if p.values.len() > 0 { total += p.values[0] }
+    if (query.chart_type == .Bar || query.chart_type == .Pie || query.chart_type == .Histogram) && res.points.len() >= 2 {
+        let max_idx: u64 = 0
+        let min_idx: u64 = 0
+        let found = false
+        let tv = 0.0
+        let lv = 0.0
+        let total = 0.0
+        let has_neg = false
+        for i in 0..res.points.len() {
+            let p = res.points[i]
+            if p.values.is_empty() { continue }
+            let v = p.values[0]
+            if v < 0.0 { has_neg = true } else { total += v }
+            if !found {
+                found = true
+                max_idx = i
+                min_idx = i
+                tv = v
+                lv = v
+            } else {
+                if v > tv { tv = v; max_idx = i }
+                if v < lv { lv = v; min_idx = i }
             }
-            if total > 0.0 {
+        }
+        if found {
+            let top = res.points[max_idx]
+            let low = res.points[min_idx]
+            if (res.aggregation == .Sum || res.aggregation == .Count) && !has_neg && total > 0.0 {
                 let share = tv * 100.0 / total
-                return "${top.label} leads ${y_name} at ${format_stat_number(tv, pfmt)} (${format_one_decimal(share)}% of top ${res.points.len()})."
+                return "${top.label} leads ${y_name} at ${format_stat_number(tv, pfmt)} (${format_one_decimal(share)}% of ${res.points.len()} groups)."
             }
+            if lv > 0.0 && tv > lv && max_idx != min_idx {
+                let ratio = tv / lv
+                return "${top.label} leads ${y_name} at ${format_stat_number(tv, pfmt)}, ${format_one_decimal(ratio)}x ${low.label} (${format_stat_number(lv, pfmt)})."
+            }
+            return "${top.label} leads ${y_name} at ${format_stat_number(tv, pfmt)} across ${res.points.len()} groups."
         }
-        if lv > 0.0 && tv > lv {
-            let ratio = tv / lv
-            return "${top.label} leads ${y_name} at ${format_stat_number(tv, pfmt)}, ${format_one_decimal(ratio)}x ${last.label} (${format_stat_number(lv, pfmt)})."
-        }
-        return "${top.label} leads ${y_name} at ${format_stat_number(tv, pfmt)} across ${res.points.len()} groups."
     }
 
     if query.chart_type == .Scatter && metrics.len() >= 2 {
@@ -1433,7 +1778,7 @@ priv fn format_stat_number(v: f64, fmt: ColumnFormat) -> str {
     if av >= 1_000_000.0 {
         return "${sign}${prefix}${format_one_decimal(av / 1_000_000.0)}M"
     }
-    if av >= 10_000.0 {
+    if av >= 10_000.0 || (fmt == .Currency && av >= 1_000.0) {
         return "${sign}${prefix}${format_one_decimal(av / 1_000.0)}K"
     }
     if av >= 100.0 {
@@ -1445,10 +1790,11 @@ priv fn format_stat_number(v: f64, fmt: ColumnFormat) -> str {
 
 /// Fast unfiltered windowed row fetch for `ui.VList`.
 pub fn Workspace.fetch_rows(ws: Workspace, dataset_id: str, offset: u64, limit: u64) -> RowPage needs { duckdb.Native } fails { EngineError } {
-    fetch_rows_impl(ws, dataset_id, [], "", false, offset, limit)?
+    fetch_rows_impl_ro(ws, dataset_id, [], "", false, offset, limit, .None)?
 }
 
 /// Fast filtered & sorted windowed row fetch for virtualized `ui.VList` tables.
+/// Caches filtered `total_rows` per `(dataset_id, filters)` so scrolling never re-runs COUNT(*).
 pub fn Workspace.fetch_rows_filtered(
     mut ws: Workspace,
     dataset_id: str,
@@ -1458,10 +1804,30 @@ pub fn Workspace.fetch_rows_filtered(
     offset: u64,
     limit: u64,
 ) -> RowPage needs { duckdb.Native } fails { EngineError } {
-    fetch_rows_impl(ws, dataset_id, filters, sort_col, sort_desc, offset, limit)?
+    let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
+        fail EngineError { message: "Dataset not found: ${dataset_id}" }
+    }
+    let meta = ws.datasets[idx].clone()
+    let cached_total: Option<u64> = if filters.is_empty() {
+        .Some(meta.row_count)
+    } else {
+        let rc_key = "${meta.id}:v${meta.version}:${std.json.encode(filters)}"
+        let rc_res = try ws.row_count_cache.get(rc_key)
+        match rc_res {
+            .Ok(n) => .Some(n)
+            .Err(_) => .None
+        }
+    }
+    let page = fetch_rows_impl_ro(ws, dataset_id, filters, sort_col, sort_desc, offset, limit, cached_total)?
+    if !filters.is_empty() && cached_total is .None {
+        let rc_key = "${meta.id}:v${meta.version}:${std.json.encode(filters)}"
+        if ws.row_count_cache.len() >= 64 { ws.row_count_cache.clear() }
+        let _ = ws.row_count_cache.insert(rc_key, page.total_rows)
+    }
+    move page
 }
 
-/// Click-to-drill-down rows backing a chart bar, line point, or slice.
+/// Click-to-drill-down rows backing a chart bar, line point, or slice (backwards-compatible wrapper).
 pub fn Workspace.drilldown_rows(
     ws: Workspace,
     dataset_id: str,
@@ -1471,33 +1837,21 @@ pub fn Workspace.drilldown_rows(
     offset: u64,
     limit: u64,
 ) -> RowPage needs { duckdb.Native } fails { EngineError } {
-    let combined: Vec<FilterSpec> = []
-    for f in filters { combined.push(f.clone()) }
-    if !x_col.is_empty() {
-        combined.push(FilterSpec { column: x_col.clone(), op: .Eq, value: x_val.clone() })
-    }
-    fetch_rows_impl(ws, dataset_id, combined, "", false, offset, limit)?
+    ws.drilldown_point(dataset_id, x_col, x_val, x_val == "(Missing)", false, [], .None, filters, offset, limit)?
 }
 
-/// Compatibility helper wrapping `fetch_rows_impl`.
-pub fn Workspace.fetch_page(
+/// Click-to-drill-down rows backing a specific `ChartPoint`: properly handles SQL `NULL`
+/// (`is_missing`), `"Others"` tail buckets (`is_others` + `kept_labels`), and time-bucketed axes.
+pub fn Workspace.drilldown_point(
     ws: Workspace,
     dataset_id: str,
-    offset: u64,
-    limit: u64,
+    x_col: str,
+    x_val: str,
+    is_missing: bool,
+    is_others: bool,
+    kept_labels: [str],
+    time_bucket: TimeBucket,
     filters: [FilterSpec],
-    sort_col: str,
-    sort_desc: bool,
-) -> RowPage needs { duckdb.Native } fails { EngineError } {
-    fetch_rows_impl(ws, dataset_id, filters, sort_col, sort_desc, offset, limit)?
-}
-
-priv fn fetch_rows_impl(
-    ws: Workspace,
-    dataset_id: str,
-    filters: [FilterSpec],
-    sort_col: str,
-    sort_desc: bool,
     offset: u64,
     limit: u64,
 ) -> RowPage needs { duckdb.Native } fails { EngineError } {
@@ -1507,35 +1861,194 @@ priv fn fetch_rows_impl(
     let meta = ws.datasets[idx].clone()
     let qt = duckdb.quote_ident(meta.active_table)
     let params: Vec<duckdb.Param> = []
+    let base_where = build_where_clause(meta, filters, mut params)?
+    let extra_clauses: Vec<str> = []
+
+    if !x_col.is_empty() {
+        let .Some(xc) = find_column(meta, x_col) else {
+            fail EngineError { message: "Drilldown column '${x_col}' not found" }
+        }
+        let qx = duckdb.quote_ident(xc.key)
+        let is_dt = is_temporal_duck_type(xc.duck_type)
+        let is_num = is_numeric_duck_type(xc.duck_type)
+        if is_missing {
+            extra_clauses.push("${qx} IS NULL")
+        } else if is_others {
+            let kept_has_missing = false
+            let kept_non_null: Vec<str> = []
+            for kl in kept_labels {
+                if kl == "(Missing)" {
+                    kept_has_missing = true
+                } else {
+                    kept_non_null.push(kl.clone())
+                }
+            }
+            if kept_has_missing {
+                extra_clauses.push("${qx} IS NOT NULL")
+            }
+            if !kept_non_null.is_empty() {
+                let ph = std.bytes.Bytes.new()
+                for i in 0..kept_non_null.len() {
+                    if i > 0 { ph.push_str(", ") }
+                    ph.push_str("?")
+                    params.push(.Str(kept_non_null[i].clone()))
+                }
+                if kept_has_missing {
+                    extra_clauses.push("CAST(${qx} AS VARCHAR) NOT IN (${ph.to_str() ?? ""})")
+                } else {
+                    extra_clauses.push("(${qx} IS NULL OR CAST(${qx} AS VARCHAR) NOT IN (${ph.to_str() ?? ""}))")
+                }
+            }
+        } else if time_bucket != .None && is_dt {
+            let unit = match time_bucket {
+                .Year => "year"
+                .Month => "month"
+                .Week => "week"
+                _ => "day"
+            }
+            params.push(.Str(x_val.clone()))
+            extra_clauses.push("DATE_TRUNC('${unit}', ${qx}) = CAST(? AS TIMESTAMP)")
+        } else if is_num {
+            let num_res = try std.num.parse_f64(x_val)
+            match num_res {
+                .Ok(v) => {
+                    params.push(.Float(v))
+                    extra_clauses.push("${qx}::DOUBLE = ?")
+                }
+                .Err(_) => {
+                    params.push(.Str(x_val.clone()))
+                    extra_clauses.push("CAST(${qx} AS VARCHAR) = ?")
+                }
+            }
+        } else {
+            params.push(.Str(x_val.clone()))
+            extra_clauses.push("CAST(${qx} AS VARCHAR) = ?")
+        }
+    }
+
+    let where_sql = if extra_clauses.is_empty() {
+        base_where
+    } else if base_where.is_empty() {
+        " WHERE ${std.text.join(extra_clauses, " AND ")}"
+    } else {
+        "${base_where} AND ${std.text.join(extra_clauses, " AND ")}"
+    }
+
+    let cnt_res = ws.db.query_params("SELECT COUNT(*) FROM ${qt}${where_sql}", params) catch {
+        e => fail EngineError { message: "Drilldown count failed: ${e.message}" }
+    }
+    let total_rows = cnt_res.get_i64(0, 0).to_u64()
+    cnt_res.close()
+
+    let cols: Vec<str> = []
+    let raw_sel = std.bytes.Bytes.new()
+    let cast_sel = std.bytes.Bytes.new()
+    for i in 0..meta.columns.len() {
+        if i > 0 {
+            raw_sel.push_str(", ")
+            cast_sel.push_str(", ")
+        }
+        let k = meta.columns[i].key
+        let qk = duckdb.quote_ident(k)
+        cols.push(k.clone())
+        raw_sel.push_str(qk)
+        cast_sel.push_str("CAST(sub.${qk} AS VARCHAR)")
+    }
+    let eff_lim = if limit == 0 || limit > 5000 { 100u64 } else { limit }
+    let sql = "SELECT ${cast_sel.to_str() ?? "*"} FROM (SELECT ${raw_sel.to_str() ?? "*"} FROM ${qt}${where_sql} ORDER BY _row_ordinal ASC LIMIT ${eff_lim} OFFSET ${offset}) sub"
+    let res = ws.db.query_params(sql, params) catch {
+        e => fail EngineError { message: "Drilldown fetch failed: ${e.message}" }
+    }
+    defer res.close()
+
+    let rows: Vec<Vec<str>> = []
+    for r in 0..res.row_count() {
+        let row: Vec<str> = []
+        for c in 0..res.col_count() {
+            row.push(if res.is_null(c, r) { "" } else { res.get_str(c, r) })
+        }
+        rows.push(move row)
+    }
+    RowPage { columns: move cols, rows: move rows, offset, limit: eff_lim, total_rows }
+}
+
+/// Compatibility helper wrapping `fetch_rows_impl_ro`.
+pub fn Workspace.fetch_page(
+    ws: Workspace,
+    dataset_id: str,
+    offset: u64,
+    limit: u64,
+    filters: [FilterSpec],
+    sort_col: str,
+    sort_desc: bool,
+) -> RowPage needs { duckdb.Native } fails { EngineError } {
+    fetch_rows_impl_ro(ws, dataset_id, filters, sort_col, sort_desc, offset, limit, .None)?
+}
+
+priv fn fetch_rows_impl_ro(
+    ws: Workspace,
+    dataset_id: str,
+    filters: [FilterSpec],
+    sort_col: str,
+    sort_desc: bool,
+    offset: u64,
+    limit: u64,
+    known_total: Option<u64>,
+) -> RowPage needs { duckdb.Native } fails { EngineError } {
+    let .Some(idx) = ws.find_dataset_idx(dataset_id) else {
+        fail EngineError { message: "Dataset not found: ${dataset_id}" }
+    }
+    let meta = ws.datasets[idx].clone()
+    let qt = duckdb.quote_ident(meta.active_table)
+    let params: Vec<duckdb.Param> = []
     let where_sql = build_where_clause(meta, filters, mut params)?
 
-    let total_rows = if filters.is_empty() {
-        meta.row_count
-    } else {
-        let cnt_res = ws.db.query_params("SELECT COUNT(*) FROM ${qt}${where_sql}", params) catch {
-            e => fail EngineError { message: "Page count failed: ${e.message}" }
+    let total_rows = match known_total {
+        .Some(n) => n
+        .None => if filters.is_empty() {
+            meta.row_count
+        } else {
+            let cnt_res = ws.db.query_params("SELECT COUNT(*) FROM ${qt}${where_sql}", params) catch {
+                e => fail EngineError { message: "Page count failed: ${e.message}" }
+            }
+            let tr = cnt_res.get_i64(0, 0).to_u64()
+            cnt_res.close()
+            tr
         }
-        let tr = cnt_res.get_i64(0, 0).to_u64()
-        cnt_res.close()
-        tr
     }
 
     let cols: Vec<str> = []
-    let sel = std.bytes.Bytes.new()
+    let raw_sel = std.bytes.Bytes.new()
+    let cast_sel = std.bytes.Bytes.new()
     for i in 0..meta.columns.len() {
-        if i > 0 { sel.push_str(", ") }
+        if i > 0 {
+            raw_sel.push_str(", ")
+            cast_sel.push_str(", ")
+        }
         let k = meta.columns[i].key
+        let qk = duckdb.quote_ident(k)
         cols.push(k.clone())
-        sel.push_str("CAST(${duckdb.quote_ident(k)} AS VARCHAR)")
-    }
-    let order_sql = if !sort_col.is_empty() && find_column(meta, sort_col) is .Some(sc) {
-        let dir = if sort_desc { "DESC NULLS LAST" } else { "ASC NULLS LAST" }
-        " ORDER BY ${duckdb.quote_ident(sc.key)} ${dir}, _row_ordinal ASC"
-    } else {
-        " ORDER BY _row_ordinal ASC"
+        raw_sel.push_str(qk)
+        cast_sel.push_str("CAST(sub.${qk} AS VARCHAR)")
     }
     let eff_lim = if limit == 0 || limit > 5000 { 100u64 } else { limit }
-    let sql = "SELECT ${sel.to_str() ?? "*"} FROM ${qt}${where_sql}${order_sql} LIMIT ${eff_lim} OFFSET ${offset}"
+    let has_sort = !sort_col.is_empty() && find_column(meta, sort_col) is .Some(_)
+
+    // Push CAST(... AS VARCHAR) to the outer SELECT so DuckDB never casts skipped rows.
+    // For unfiltered unsorted VList scrolling, use 1-based _row_ordinal keyset range instead of ORDER BY + OFFSET.
+    let sql = if !has_sort && filters.is_empty() {
+        let hi = offset + eff_lim
+        "SELECT ${cast_sel.to_str() ?? "*"} FROM (SELECT _row_ordinal, ${raw_sel.to_str() ?? "*"} FROM ${qt} WHERE _row_ordinal > ${offset} AND _row_ordinal <= ${hi}) sub ORDER BY sub._row_ordinal ASC"
+    } else {
+        let order_sql = if has_sort {
+            let .Some(sc) = find_column(meta, sort_col) else { fail EngineError { message: "unreachable" } }
+            let dir = if sort_desc { "DESC NULLS LAST" } else { "ASC NULLS LAST" }
+            " ORDER BY ${duckdb.quote_ident(sc.key)} ${dir}, _row_ordinal ASC"
+        } else {
+            " ORDER BY _row_ordinal ASC"
+        }
+        "SELECT ${cast_sel.to_str() ?? "*"} FROM (SELECT ${raw_sel.to_str() ?? "*"} FROM ${qt}${where_sql}${order_sql} LIMIT ${eff_lim} OFFSET ${offset}) sub"
+    }
     let res = ws.db.query_params(sql, params) catch {
         e => fail EngineError { message: "Page fetch failed: ${e.message}" }
     }
@@ -1557,6 +2070,33 @@ priv fn fetch_rows_impl(
         limit: eff_lim,
         total_rows,
     }
+}
+
+priv fn neutralize_csv_formula(val: str) -> str {
+    if val.is_empty() { return "" }
+    let b0 = val.byte(0)
+    if b0 == 61u8 || b0 == 43u8 || b0 == 45u8 || b0 == 64u8 || b0 == 9u8 || b0 == 13u8 {
+        return "'${val}"
+    }
+    val.clone()
+}
+
+priv fn canonicalize_path(p: str) -> str needs { std.sys.Fs } {
+    if p.is_empty() { return "" }
+    let r = try std.path.resolve(p)
+    if r is .Ok(resolved) {
+        return resolved
+    }
+    let norm = std.path.normalize(p)
+    let par = try std.path.parent(norm)
+    let name = try std.path.file_name(norm)
+    if par is .Ok(pd) && name is .Ok(fn_s) {
+        let rp = try std.path.resolve(pd)
+        if rp is .Ok(rpd) {
+            return std.path.join(rpd, fn_s)
+        }
+    }
+    norm
 }
 
 /// Export an active dataset (with optional filters) to RFC-4180 CSV bytes using Blood's `pkg/csv`.
@@ -1594,13 +2134,15 @@ pub fn Workspace.export_csv_bytes(ws: Workspace, dataset_id: str, filters: [Filt
     let opts = csv.Options.rfc4180()
     for i in 0..cols.len() {
         if i > 0 { out.push_byte(44u8) }
-        csv.write_field(mut out, std.bytes.of_str(cols[i]), opts)
+        csv.write_field(mut out, std.bytes.of_str(neutralize_csv_formula(cols[i])), opts)
     }
     out.push_byte(10u8)
     for r in 0..res.row_count() {
         for c in 0..res.col_count() {
             if c > 0 { out.push_byte(44u8) }
-            let val = if res.is_null(c, r) { "" } else { res.get_str(c, r) }
+            let raw = if res.is_null(c, r) { "" } else { res.get_str(c, r) }
+            let is_num = c < meta.columns.len() && is_numeric_duck_type(meta.columns[c].duck_type)
+            let val = if is_num { raw } else { neutralize_csv_formula(raw) }
             csv.write_field(mut out, std.bytes.of_str(val), opts)
         }
         out.push_byte(10u8)
@@ -1609,22 +2151,36 @@ pub fn Workspace.export_csv_bytes(ws: Workspace, dataset_id: str, filters: [Filt
 }
 
 /// Write dataset (with optional filters) directly to disk via DuckDB COPY. Refuses source overwrite.
-pub fn Workspace.export_csv(ws: Workspace, id: str, filters: [FilterSpec], path: str) needs { duckdb.Native } fails { EngineError } {
+pub fn Workspace.export_csv(ws: Workspace, id: str, filters: [FilterSpec], path: str) needs { duckdb.Native, std.sys.Fs } fails { EngineError } {
     ws.write_csv(id, filters, path)?
 }
 
-/// Write dataset (with optional filters) directly to disk via DuckDB COPY. Refuses source overwrite.
-pub fn Workspace.write_csv(ws: Workspace, id: str, filters: [FilterSpec], path: str) needs { duckdb.Native } fails { EngineError } {
+/// Write dataset (with optional filters) directly to disk via DuckDB COPY. Refuses source overwrite
+/// (comparing canonicalized paths) and neutralizes formula injection on text cells.
+pub fn Workspace.write_csv(ws: Workspace, id: str, filters: [FilterSpec], path: str) needs { duckdb.Native, std.sys.Fs } fails { EngineError } {
     let .Some(idx) = ws.find_dataset_idx(id) else { fail EngineError { message: "Dataset unavailable." } }
+    let dest_canon = canonicalize_path(path)
     for ds in ws.datasets {
-        if path == ds.source_path { fail EngineError { message: "Choose a different name to preserve the source file." } }
+        if !ds.source_path.is_empty() && dest_canon == canonicalize_path(ds.source_path) {
+            fail EngineError { message: "Choose a different name to preserve the source file." }
+        }
     }
     let m = ws.datasets[idx]
     let params: Vec<duckdb.Param> = []
     let condition = build_where_clause(m, filters, mut params)?
     let table = duckdb.quote_ident(m.active_table)
     let dest = duckdb.quote_literal(path)
-    let result = ws.db.query_params("COPY (SELECT * EXCLUDE (_row_ordinal) FROM ${table}${condition} ORDER BY _row_ordinal) TO ${dest} (FORMAT CSV, HEADER TRUE)", params) catch {
+    let sel = std.bytes.Bytes.new()
+    for i in 0..m.columns.len() {
+        if i > 0 { sel.push_str(", ") }
+        let qk = duckdb.quote_ident(m.columns[i].key)
+        if is_numeric_duck_type(m.columns[i].duck_type) {
+            sel.push_str(qk)
+        } else {
+            sel.push_str("CASE WHEN ${qk} IS NULL THEN NULL WHEN length(CAST(${qk} AS VARCHAR)) > 0 AND left(CAST(${qk} AS VARCHAR), 1) IN ('=', '+', '-', '@', chr(9), chr(13)) THEN '''' || CAST(${qk} AS VARCHAR) ELSE CAST(${qk} AS VARCHAR) END AS ${qk}")
+        }
+    }
+    let result = ws.db.query_params("COPY (SELECT ${sel.to_str() ?? "*"} FROM ${table}${condition} ORDER BY _row_ordinal) TO ${dest} (FORMAT CSV, HEADER TRUE)", params) catch {
         e => fail EngineError { message: e.message }
     }
     result.close()

@@ -74,7 +74,9 @@ pub fn draw_gpu_chart(
         ch,
         ChartMorph.new(),
         LIGHT_DEFAULT_X,
+        LIGHT_DEFAULT_Y,
         0.0,
+        engine.ColumnFormat.Number,
         y_format,
         width,
         height,
@@ -82,24 +84,33 @@ pub fn draw_gpu_chart(
         hover_idx,
         hover_ax,
         hover_ay,
+        if hover_idx is .Some(_) { 1.0 } else { 0.0 },
+        hover_ax,
+        hover_ay,
+        -1,
+        -1,
         interactive,
     )
 }
 
 /// Obsidian, Black Chrome & Red Chrome Metal GPU chart renderer.
-/// - Samples `morph.sample(ch)` + `morph.lerp_bounds(...)` for smooth spring transitions.
-/// - Renders luminous vertical crimson-to-obsidian gradient fills under BOTH Line and Area curves.
-/// - Renders dual-pass glow + crisp core line strokes and glowing ruby pinhead vertices.
+/// - Zero-clone fast path at rest; samples `morph.sample(...)` + `morph.lerp_bounds(...)` when animating.
+/// - Smoothly interpolates Y-axis tick/gridline positions during morphs.
+/// - Uses `viz.compute_pie_geometry(pf)` and `viz.compute_scatter_points(...)` for exact geometry alignment.
+/// - Rounds only outer bar tips (flat at zero baseline, handles negative bars!) and anchors
+///   Line/Area gradient fills at `viz.value_to_y(pf, 0.0)`.
 /// - Renders Bar / Histogram charts via `QUAD_GRADIENT` (`border: .None`, `rim_alpha > 0.05`)
-///   so our custom MSL Material 5 (`SculptedRedChromeBar`) runs on every bar (up to 64 bars).
-/// - Anchors frosted `BlackChromeSurface` hover tooltips without flooding hover messages.
+///   so custom MSL Material 5 (`SculptedRedChromeBar`) runs on every bar (up to 64 bars).
+/// - Uses gliding non-frosted translucent `BlackChromeSurface` hover tooltips (zero 6-pass blur!).
 pub fn draw_gpu_chart_morphed(
     mut v: ui.View<Msg>,
     key: str,
     ch: engine.AggregateResult,
     morph: ChartMorph,
     light_x: f32,
+    light_y: f32,
     light_phase: f32,
+    x_format: engine.ColumnFormat,
     y_format: engine.ColumnFormat,
     width: f32,
     height: f32,
@@ -107,13 +118,19 @@ pub fn draw_gpu_chart_morphed(
     hover_idx: Option<u64>,
     hover_ax: f32,
     hover_ay: f32,
+    hover_t: f32,
+    tip_anchor_x: f32,
+    tip_anchor_y: f32,
+    last_cell_x: i32,
+    last_cell_y: i32,
     interactive: bool,
 ) {
     let pal = if is_dark { viz.Palette.dark() } else { viz.Palette.light() }
     let eff_w = if width > 240.0 { width } else { 240.0 }
     let eff_h = if height > 180.0 { height } else { 180.0 }
 
-    let render_ch = morph.sample(ch)
+    let sampling = morph.is_sampling()
+    let render_ch = if sampling { morph.sample(ch.clone()) } else { ch.clone() }
     let pf_target = viz.compute_plot_frame(ch, eff_w, eff_h)
     let (my_min, my_max) = morph.lerp_bounds(pf_target.y_min, pf_target.y_max)
     let pf = viz.PlotFrame {
@@ -124,8 +141,15 @@ pub fn draw_gpu_chart_morphed(
         y_min: my_min,
         y_max: my_max,
     }
+    let morph_fade: f32 = if morph.active && morph.baseline_grow {
+        clamp_f32(morph.progress.value, 0.08, 1.0)
+    } else {
+        1.0
+    }
     let ticks = viz.compute_nice_ticks(pf_target.y_min, pf_target.y_max, 5u64)
     let n_series = num_series_of(render_ch)
+    let _ = hover_ax
+    let _ = hover_ay
 
     let grid_col = if is_dark {
         ui.Color.srgb(28u8, 29u8, 34u8, 0.55)
@@ -152,6 +176,18 @@ pub fn draw_gpu_chart_morphed(
     let is_bar_like = render_ch.chart_type == .Bar || render_ch.chart_type == .Histogram || render_ch.chart_type == .Composed
     let bars_geom = if is_bar_like { viz.compute_bars(render_ch, pf) } else { [] }
     let use_sculpted_bars = is_bar_like && bars_geom.len() <= 64u64
+    let is_scatter = render_ch.chart_type == .Scatter
+    let (scatter_pts, scatter_bounds): (Vec<viz.LinePointGeom>, viz.ScatterBounds) = if is_scatter {
+        viz.compute_scatter_points(render_ch, pf)
+    } else {
+        let empty_pts: Vec<viz.LinePointGeom> = []
+        (move empty_pts, viz.ScatterBounds { x_min: 0.0, x_max: 1.0, x_ticks: [] })
+    }
+    let pie_geom = if render_ch.chart_type == .Pie {
+        viz.compute_pie_geometry(pf)
+    } else {
+        viz.PieGeom { cx: 0.0, cy: 0.0, outer_r: 0.0, inner_r: 0.0, ring_r: 0.0, ring_w: 0.0 }
+    }
 
     let wrap_st = v.style(ui.Style { clip_children: true })
 
@@ -160,7 +196,8 @@ pub fn draw_gpu_chart_morphed(
         if render_ch.chart_type != .Pie {
             for ti in 0..ticks.len() {
                 let val = ticks[ti]
-                let gy = viz.value_to_y(pf_target, val)
+                let gy = viz.value_to_y(pf, val)
+                if gy < pf.y - 6.0 || gy > pf.y + pf.h + 6.0 { continue }
                 let is_base = val == 0.0 || ti == 0u64
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(pf.x, gy, pf.w, 1.0),
@@ -174,8 +211,29 @@ pub fn draw_gpu_chart_morphed(
                 })
             }
 
-            // Clean X-axis labels
-            if !render_ch.points.is_empty() {
+            // Clean X-axis labels (numeric bounds for Scatter; category/temporal labels otherwise)
+            if is_scatter && !scatter_bounds.x_ticks.is_empty() {
+                let x_span = scatter_bounds.x_max - scatter_bounds.x_min
+                for xti in 0..scatter_bounds.x_ticks.len() {
+                    let xv = scatter_bounds.x_ticks[xti]
+                    let norm = if x_span > 0.0 {
+                        (xv - scatter_bounds.x_min) / x_span
+                    } else {
+                        0.5
+                    }
+                    let clamped_n = if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+                    let tx = pf.x + clamped_n.to_f32() * pf.w
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(tx, pf.y + pf.h, 1.0, 4.0),
+                        fill: base_line_col,
+                    })
+                    let _ = v.paint_text(viz.format_compact(xv, x_format), ui.PaintText {
+                        at: ui.Rect.new(tx - 44.0, pf.y + pf.h + 14.0, 88.0, 16.0),
+                        color: tick_ink,
+                        font: lbl_font,
+                    })
+                }
+            } else if !render_ch.points.is_empty() {
                 let n = render_ch.points.len()
                 let max_labels: u64 = if pf.w < 460.0 { 5u64 } else if pf.w < 740.0 { 8u64 } else { 12u64 }
                 let step: u64 = if n > max_labels { (n + max_labels - 1u64) / max_labels } else { 1u64 }
@@ -199,24 +257,24 @@ pub fn draw_gpu_chart_morphed(
                 }
             }
         } else {
-            // Pie / Donut center total & right-aligned legend
+            // Pie / Donut center total & right-aligned legend aligned to shared compute_pie_geometry(pf)
             let slices = viz.compute_pie_slices(render_ch)
-            let cx = pf.x + pf.w * 0.30
-            let cy = pf.y + pf.h * 0.50
+            let cx = pie_geom.cx
+            let cy = pie_geom.cy
             let total = 0.0
             for p in render_ch.points {
-                if !p.values.is_empty() && p.values[0] > 0.0 { total += p.values[0] }
+                if !p.is_missing && !p.values.is_empty() && p.values[0] > 0.0 { total += p.values[0] }
             }
             let center_font = ui.Font.aligned(20.0, ui.FACE_LIGHT, .Center)
             let center_sub = ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center)
             let _ = v.paint_text(viz.format_compact(total, y_format), ui.PaintText {
                 at: ui.Rect.new(cx - 56.0, cy - 15.0, 112.0, 24.0),
-                color: primary,
+                color: primary.with_alpha(morph_fade),
                 font: center_font,
             })
             let _ = v.paint_text("total", ui.PaintText {
                 at: ui.Rect.new(cx - 40.0, cy + 10.0, 80.0, 14.0),
-                color: faint,
+                color: faint.with_alpha(morph_fade),
                 font: center_sub,
             })
             let max_l = if slices.len() > 8u64 { 8u64 } else { slices.len() }
@@ -252,6 +310,7 @@ pub fn draw_gpu_chart_morphed(
         // Direct fallback paint_rect for high-density (>64) bars & overall value labels
         if is_bar_like {
             for b in bars_geom {
+                if b.point_idx < render_ch.points.len() && render_ch.points[b.point_idx].is_missing { continue }
                 let is_hov = match hover_idx { .Some(hi) => hi == b.point_idx, .None => false }
                 if !use_sculpted_bars {
                     let raw_c = viz.series_color(b.series_idx, is_dark)
@@ -274,7 +333,13 @@ pub fn draw_gpu_chart_morphed(
                     let vs = viz.format_compact(b.value, y_format)
                     let lbl_w: f32 = if b.w > 88.0 { b.w } else { 88.0 }
                     let lx = b.x + b.w * 0.5 - lbl_w * 0.5
-                    let ly = if b.y > 22.0 { b.y - 20.0 } else { 2.0 }
+                    let ly = if b.value < 0.0 {
+                        b.y + b.h + 4.0
+                    } else if b.y > 22.0 {
+                        b.y - 20.0
+                    } else {
+                        2.0
+                    }
                     let _ = v.paint_text(vs, ui.PaintText {
                         at: ui.Rect.new(lx, ly, lbl_w, 15.0),
                         color: if is_hov { primary } else { muted },
@@ -282,70 +347,84 @@ pub fn draw_gpu_chart_morphed(
                     })
                 }
             }
-        } else if render_ch.chart_type == .Scatter {
-            let pts = viz.compute_line_points(render_ch, pf)
-            for p in pts {
+        } else if is_scatter {
+            for p in scatter_pts {
                 let is_hov = match hover_idx { .Some(hi) => hi == p.point_idx, .None => false }
                 let col = ui_col(viz.series_color(p.series_idx, is_dark))
                 let dim_other = hover_idx is .Some(_) && !is_hov
-                let halo_r: f32 = if is_hov { 11.0 } else { 6.5 }
-                let ring_r: f32 = if is_hov { 5.2 } else { 3.6 }
-                let core_r: f32 = if is_hov { 2.2 } else { 1.5 }
+                let halo_r: f32 = (if is_hov { 11.0 } else { 6.5 }) * (0.55 + 0.45 * morph_fade)
+                let ring_r: f32 = (if is_hov { 5.2 } else { 3.6 }) * (0.55 + 0.45 * morph_fade)
+                let core_r: f32 = (if is_hov { 2.2 } else { 1.5 }) * (0.55 + 0.45 * morph_fade)
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(p.cx - halo_r, p.cy - halo_r, halo_r * 2.0, halo_r * 2.0),
-                    fill: col.with_alpha(if dim_other { 0.08 } else if is_hov { 0.30 } else { 0.22 }),
+                    fill: col.with_alpha((if dim_other { 0.08 } else if is_hov { 0.30 } else { 0.22 }) * morph_fade),
                     radius: halo_r,
                 })
                 let _ = v.paint_rect(ui.PaintRect {
                     at: ui.Rect.new(p.cx - ring_r, p.cy - ring_r, ring_r * 2.0, ring_r * 2.0),
-                    fill: if dim_other { col.with_alpha(0.38) } else { col },
+                    fill: (if dim_other { col.with_alpha(0.38) } else { col }).with_alpha(morph_fade * (if dim_other { 0.38 } else { 1.0 })),
                     radius: ring_r,
                 })
                 if !dim_other {
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect.new(p.cx - core_r, p.cy - core_r, core_r * 2.0, core_r * 2.0),
-                        fill: ui.Color.srgb(255u8, 244u8, 244u8, 1.0),
+                        fill: ui.Color.srgb(255u8, 244u8, 244u8, morph_fade),
                         radius: core_r,
                     })
                 }
             }
         }
 
-        // 2. Sculpted 3D metallic red-chrome bars (Material 5: QUAD_GRADIENT + border: .None)
+        // 2. Sculpted 3D metallic red-chrome bars / histogram bins (Material 5: QUAD_GRADIENT + border: .None)
         if use_sculpted_bars && !bars_geom.is_empty() {
+            let is_hist = render_ch.chart_type == .Histogram
             v.stack("${key}_bars", ui.Box { w: .Fixed { pt: eff_w }, h: .Fixed { pt: eff_h } }) { mut v =>
                 for bi in 0..bars_geom.len() {
                     let b = bars_geom[bi]
+                    if b.point_idx < render_ch.points.len() && render_ch.points[b.point_idx].is_missing { continue }
                     let is_hov = match hover_idx { .Some(hi) => hi == b.point_idx, .None => false }
                     let raw_c = viz.series_color(b.series_idx, is_dark)
                     let dim_other = hover_idx is .Some(_) && !is_hov
-                    let rad = if b.w >= 14.0 { 5.0 } else { 2.5 }
+                    let is_neg = b.value < 0.0
+                    let rad = if is_hist {
+                        if b.w >= 10.0 { 3.5 } else { 2.0 }
+                    } else if b.w >= 14.0 {
+                        5.0
+                    } else {
+                        2.5
+                    }
                     let top_a: f32 = if dim_other { 0.34 } else { 1.0 }
                     let bot_a: f32 = if dim_other { 0.24 } else { 1.0 }
-                    let top_col = if is_hov {
+                    let bright_col = if is_hov {
                         brighter_shade(raw_c, 0.22)
                     } else if dim_other {
                         ui_col(raw_c).with_alpha(top_a)
                     } else {
                         brighter_shade(raw_c, 0.04)
                     }
-                    let bot_col = if is_hov {
+                    let dark_col = if is_hov {
                         darker_shade(raw_c, 0.48, 1.0)
                     } else if dim_other {
                         darker_shade(raw_c, 0.30, bot_a)
                     } else {
                         darker_shade(raw_c, 0.32, 1.0)
                     }
+                    // Round ONLY the outer tip away from zero baseline; keep baseline edge flat!
+                    let bar_radii = if is_neg {
+                        ui.CornerRadii.new(1.0, 1.0, rad, rad)
+                    } else {
+                        ui.CornerRadii.new(rad, rad, 1.0, 1.0)
+                    }
                     // Leave `border: .None` so Blood UI's encoder keeps `rim_alpha > 0.05`
                     // and invokes our custom MSL Material 5 (`SculptedRedChromeBar`)!
                     let bar_st = v.style(ui.Style {
                         gradient: .Some(ui.Gradient {
-                            from: top_col,
-                            to: bot_col,
+                            from: if is_neg { dark_col } else { bright_col },
+                            to: if is_neg { bright_col } else { dark_col },
                             vertical: true,
                             rim_alpha: if dim_other { 0.12 } else if is_hov { 0.62 } else { 0.45 },
                         }),
-                        radii: .Some(ui.CornerRadii.new(rad, rad, 2.0, 2.0)),
+                        radii: .Some(bar_radii),
                     })
                     v.col_ix(bi, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: b.y, left: b.x, right: 0.0, bottom: 0.0 } }) { mut v =>
                         v.rect("bar", ui.Box { w: .Fixed { pt: b.w }, h: .Fixed { pt: b.h }, style: bar_st })
@@ -354,10 +433,10 @@ pub fn draw_gpu_chart_morphed(
             }
         }
 
-        // 3. Rich crimson-to-obsidian vertical gradient fill under BOTH Line and Area curves!
+        // 3. Rich crimson-to-obsidian vertical gradient fill anchored at zero baseline (positive & negative safe!)
         if (render_ch.chart_type == .Line || render_ch.chart_type == .Area) && !render_ch.points.is_empty() {
             let pts = viz.compute_line_points(render_ch, pf)
-            let base_y = pf.y + pf.h
+            let zero_y = viz.value_to_y(pf, 0.0)
             let max_s = if n_series > 6u64 { 6u64 } else { n_series }
             let n_pts = render_ch.points.len()
             let tri_seg_cap = if max_s > 0u64 { 128u64 / (max_s * 2u64) + 1u64 } else { 64u64 }
@@ -365,7 +444,7 @@ pub fn draw_gpu_chart_morphed(
             v.canvas_static("${key}_area", ui.Size { w: eff_w, h: eff_h }) { mut c =>
                 for s in 0..max_s {
                     let base_c = ui_col(viz.series_color(s, is_dark))
-                    let fill_top_alpha: f32 = if render_ch.chart_type == .Area {
+                    let fill_top_alpha: f32 = (if render_ch.chart_type == .Area {
                         if n_series == 1u64 {
                             if is_dark { 0.22 } else { 0.14 }
                         } else if s == 0u64 {
@@ -377,18 +456,19 @@ pub fn draw_gpu_chart_morphed(
                         if is_dark { 0.16 } else { 0.11 }
                     } else {
                         if s == 0u64 { if is_dark { 0.08 } else { 0.05 } } else { if is_dark { 0.04 } else { 0.025 } }
-                    }
+                    }) * morph_fade
                     let top_a = base_c.with_alpha(fill_top_alpha)
                     let bot_a = base_c.with_alpha(0.0)
                     if max_seg >= 2u64 {
                         for i in 0..(max_seg - 1u64) {
+                            if render_ch.points[i].is_missing || render_ch.points[i + 1u64].is_missing { continue }
                             let i0 = i * n_series + s
                             let i1 = (i + 1u64) * n_series + s
                             if i1 >= pts.len() { break }
                             let p0 = ui.canvas.Pt.new(pts[i0].cx, pts[i0].cy)
                             let p1 = ui.canvas.Pt.new(pts[i1].cx, pts[i1].cy)
-                            let b0 = ui.canvas.Pt.new(pts[i0].cx, base_y)
-                            let b1 = ui.canvas.Pt.new(pts[i1].cx, base_y)
+                            let b0 = ui.canvas.Pt.new(pts[i0].cx, zero_y)
+                            let b1 = ui.canvas.Pt.new(pts[i1].cx, zero_y)
                             c.tri(p0, p1, b1, top_a, top_a, bot_a, 0u32)
                             c.tri(p0, b1, b0, top_a, bot_a, bot_a, 0u32)
                         }
@@ -396,19 +476,20 @@ pub fn draw_gpu_chart_morphed(
                 }
             }
 
-            // Dual-pass luminous line strokes: soft outer crimson glow + crisp bright core
+            // Dual-pass luminous line strokes: soft outer crimson glow + crisp bright core (skipping NULL gaps!)
             v.canvas_static("${key}_lines", ui.Size { w: eff_w, h: eff_h }) { mut c =>
                 let glow_segs: u64 = 0u64
                 for s in 0..max_s {
                     let col = ui_col(viz.series_color(s, is_dark))
                     let glow_st = ui.canvas.StrokeStyle {
                         width: if s == 0u64 { 5.5 } else { 3.5 },
-                        ink: col.with_alpha(if is_dark { 0.22 } else { 0.10 }),
+                        ink: col.with_alpha((if is_dark { 0.22 } else { 0.10 }) * morph_fade),
                         caps: ui.CAP_ROUND,
                     }
                     if n_pts >= 2u64 {
                         for i in 0..(n_pts - 1u64) {
                             if glow_segs >= 240u64 { break }
+                            if render_ch.points[i].is_missing || render_ch.points[i + 1u64].is_missing { continue }
                             let i0 = i * n_series + s
                             let i1 = (i + 1u64) * n_series + s
                             if i1 >= pts.len() { break }
@@ -425,11 +506,11 @@ pub fn draw_gpu_chart_morphed(
                 let core_segs: u64 = 0u64
                 for s in 0..max_s {
                     let raw_col = viz.series_color(s, is_dark)
-                    let core_col = if s == 0u64 && is_dark {
+                    let core_col = (if s == 0u64 && is_dark {
                         ui.Color.srgb(255u8, 62u8, 70u8, 1.0)
                     } else {
                         ui_col(raw_col)
-                    }
+                    }).with_alpha(morph_fade)
                     let core_st = ui.canvas.StrokeStyle {
                         width: if s == 0u64 { 2.2 } else { 1.75 },
                         ink: core_col,
@@ -438,6 +519,7 @@ pub fn draw_gpu_chart_morphed(
                     if n_pts >= 2u64 {
                         for i in 0..(n_pts - 1u64) {
                             if core_segs >= 240u64 { break }
+                            if render_ch.points[i].is_missing || render_ch.points[i + 1u64].is_missing { continue }
                             let i0 = i * n_series + s
                             let i1 = (i + 1u64) * n_series + s
                             if i1 >= pts.len() { break }
@@ -457,6 +539,7 @@ pub fn draw_gpu_chart_morphed(
                 if hover_idx is .Some(hi) {
                     for p in pts {
                         if p.series_idx == 0u64 && p.point_idx == hi {
+                            if p.point_idx < render_ch.points.len() && render_ch.points[p.point_idx].is_missing { break }
                             let _ = v.paint_rect(ui.PaintRect {
                                 at: ui.Rect.new(p.cx, pf.y, 1.0, pf.h),
                                 fill: accent.with_alpha(0.45),
@@ -467,6 +550,7 @@ pub fn draw_gpu_chart_morphed(
                 }
                 for p in pts {
                     if p.series_idx >= max_s { continue }
+                    if p.point_idx < render_ch.points.len() && render_ch.points[p.point_idx].is_missing { continue }
                     let is_hov = match hover_idx { .Some(hi) => hi == p.point_idx, .None => false }
                     let col = ui_col(viz.series_color(p.series_idx, is_dark))
                     if is_hov {
@@ -491,17 +575,17 @@ pub fn draw_gpu_chart_morphed(
                         let cr: f32 = if p.series_idx == 0u64 { 1.5 } else { 1.1 }
                         let _ = v.paint_rect(ui.PaintRect {
                             at: ui.Rect.new(p.cx - hr, p.cy - hr, hr * 2.0, hr * 2.0),
-                            fill: col.with_alpha(if is_dark { 0.26 } else { 0.14 }),
+                            fill: col.with_alpha((if is_dark { 0.26 } else { 0.14 }) * morph_fade),
                             radius: hr,
                         })
                         let _ = v.paint_rect(ui.PaintRect {
                             at: ui.Rect.new(p.cx - rr, p.cy - rr, rr * 2.0, rr * 2.0),
-                            fill: col,
+                            fill: col.with_alpha(morph_fade),
                             radius: rr,
                         })
                         let _ = v.paint_rect(ui.PaintRect {
                             at: ui.Rect.new(p.cx - cr, p.cy - cr, cr * 2.0, cr * 2.0),
-                            fill: ui.Color.srgb(255u8, 244u8, 244u8, 1.0),
+                            fill: ui.Color.srgb(255u8, 244u8, 244u8, morph_fade),
                             radius: cr,
                         })
                     }
@@ -509,29 +593,28 @@ pub fn draw_gpu_chart_morphed(
             }
         } else if render_ch.chart_type == .Pie {
             let slices = viz.compute_pie_slices(render_ch)
-            let cx = pf.x + pf.w * 0.30
-            let cy = pf.y + pf.h * 0.50
-            let min_d = if pf.h * 0.40 < pf.w * 0.24 { pf.h * 0.40 } else { pf.w * 0.24 }
-            let rad = if min_d > 36.0 { min_d } else { 36.0 }
-            let ring_w = rad * 0.42
+            let cx = pie_geom.cx
+            let cy = pie_geom.cy
+            let ring_r = pie_geom.ring_r
+            let ring_w = pie_geom.ring_w * (0.72 + 0.28 * morph_fade)
             v.canvas_static("${key}_pie", ui.Size { w: eff_w, h: eff_h }) { mut c =>
                 for i in 0..slices.len() {
                     let sl = slices[i]
                     let is_hov = match hover_idx { .Some(hi) => hi == sl.point_idx, .None => false }
                     let base_c = viz.series_color(i, is_dark)
-                    let col = if is_hov {
+                    let col = (if is_hov {
                         brighter_shade(base_c, 0.20)
                     } else if hover_idx is .Some(_) {
                         ui_col(base_c).with_alpha(0.42)
                     } else {
                         ui_col(base_c)
-                    }
+                    }).with_alpha(morph_fade * (if hover_idx is .Some(_) && !is_hov { 0.42 } else { 1.0 }))
                     let st = ui.canvas.StrokeStyle {
                         width: if is_hov { ring_w + 5.0 } else { ring_w },
                         ink: col,
                         caps: 0u32,
                     }
-                    c.arc(ui.canvas.Pt.new(cx, cy), rad * 0.72, sl.start_rad, sl.end_rad, st)
+                    c.arc(ui.canvas.Pt.new(cx, cy), ring_r, sl.start_rad, sl.end_rad, st)
                 }
             }
         }
@@ -549,7 +632,7 @@ pub fn draw_gpu_chart_morphed(
                 radius: 8.0,
                 pad: ui.Insets.xy(10.0, 4.0),
                 glass: .Surface,
-                glass_rim: .Some(rim_black_chrome(light_x, light_phase, 0.65)),
+                glass_rim: .Some(rim_black_chrome(light_x, light_y, light_phase, 0.65)),
             })
             let leg_txt = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
             v.row("legend_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 4.0, right: 20.0, bottom: 0.0, left: 0.0 } }) { mut v =>
@@ -568,8 +651,8 @@ pub fn draw_gpu_chart_morphed(
             }
         }
 
-        // 5. Anchored frosted smoked-glass hover tooltip (`BlackChromeSurface` + `QUAD_FROST`)
-        if interactive {
+        // 5. Gliding translucent `BlackChromeSurface` hover tooltip (NO QUAD_FROST — skips 6-pass full-screen blur!)
+        if interactive && hover_t > 0.01 {
             if hover_idx is .Some(hi) && hi < ch.points.len() {
                 let pt = ch.points[hi]
                 let metric_lbl = if !ch.y_axis_labels.is_empty() {
@@ -598,38 +681,39 @@ pub fn draw_gpu_chart_morphed(
                 } else {
                     60.0
                 }
-                let tx = clamp_f32(hover_ax - est_w * 0.5, 10.0, eff_w - est_w - 10.0)
-                let ty = if hover_ay - tip_h - 14.0 >= 8.0 {
-                    hover_ay - tip_h - 14.0
+                let tx = clamp_f32(tip_anchor_x - est_w * 0.5, 10.0, eff_w - est_w - 10.0)
+                let ty = if tip_anchor_y - tip_h - 14.0 >= 8.0 {
+                    tip_anchor_y - tip_h - 14.0
                 } else {
-                    clamp_f32(hover_ay + 14.0, 8.0, eff_h - tip_h - 8.0)
+                    clamp_f32(tip_anchor_y + 14.0, 8.0, eff_h - tip_h - 8.0)
                 }
+                let ht = clamp_f32(hover_t, 0.0, 1.0)
 
                 let tip_st = v.style(ui.Style {
                     bg: .Some(if is_dark {
-                        ui.Color.srgb(13u8, 13u8, 17u8, 0.92)
+                        ui.Color.srgb(13u8, 13u8, 17u8, 0.88 * ht)
                     } else {
-                        ui.Color.srgb(252u8, 252u8, 254u8, 0.96)
+                        ui.Color.srgb(252u8, 252u8, 254u8, 0.92 * ht)
                     }),
                     border_w: 1.0,
-                    border: .Some(if is_dark { ui.Color.srgb(52u8, 56u8, 66u8, 0.85) } else { ui_col(pal.border) }),
+                    border: .Some(if is_dark { ui.Color.srgb(52u8, 56u8, 66u8, 0.85 * ht) } else { ui_col(pal.border).with_alpha(ht) }),
                     radius: 10.0,
                     corners: .Squircle,
                     pad: ui.Insets.xy(12.0, 8.0),
                     overlay: true,
                     blocks_input: false,
-                    frost: 0.88,
+                    frost: 0.0,
                     glass: .Surface,
-                    glass_rim: .Some(rim_black_chrome(light_x, light_phase, 0.90)),
+                    glass_rim: .Some(rim_black_chrome(light_x, light_y, light_phase, 0.90 * ht)),
                     shadow_blur: 16.0,
                     shadow_dy: 8.0,
-                    shadow_alpha: if is_dark { 0.52 } else { 0.14 },
+                    shadow_alpha: (if is_dark { 0.52 } else { 0.14 }) * ht,
                 })
-                let tip_title_st = v.style(ui.Style { color: .Some(primary), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
-                let tip_metric_st = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
-                let tip_val_st = v.style(ui.Style { color: .Some(accent_hi), font: ui.Font.sized(12.5, ui.FACE_TABULAR_MONO) })
-                let tip_hint_st = v.style(ui.Style { color: .Some(faint), font: ui.Font.sized(10.0, ui.FACE_REGULAR) })
-                let tip_row_st = v.style(ui.Style { color: .Some(muted), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
+                let tip_title_st = v.style(ui.Style { color: .Some(primary.with_alpha(ht)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+                let tip_metric_st = v.style(ui.Style { color: .Some(muted.with_alpha(ht)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+                let tip_val_st = v.style(ui.Style { color: .Some(accent_hi.with_alpha(ht)), font: ui.Font.sized(12.5, ui.FACE_TABULAR_MONO) })
+                let tip_hint_st = v.style(ui.Style { color: .Some(faint.with_alpha(ht)), font: ui.Font.sized(10.0, ui.FACE_REGULAR) })
+                let tip_row_st = v.style(ui.Style { color: .Some(muted.with_alpha(ht)), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
 
                 v.col("tip_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: ty, left: tx, right: 0.0, bottom: 0.0 } }) { mut v =>
                     v.col("hover_tip", ui.Box { w: .Hug, min_w: 128.0, h: .Hug, gap: 2.0, style: tip_st }) { mut v =>
@@ -653,27 +737,34 @@ pub fn draw_gpu_chart_morphed(
         }
     }
 
-    // Hover-deduplicated hit-testing against target geometry
+    // Hover-deduplicated hit-testing against target geometry + coarse 32x32 cursor lighting
     if interactive {
         let ch_snap = ch.clone()
         let prev_hover = hover_idx
+        let prev_cx = last_cell_x
+        let prev_cy = last_cell_y
         v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
             match ev.kind {
                 .Move => {
                     let hit = viz.hit_test_chart_anchor(ch_snap, pf_target, ev.x, ev.y)
-                    match hit {
-                        .Some(hr) => {
-                            if prev_hover is .Some(ph) && ph == hr.point_idx {
-                                return .Pass
-                            }
-                            .Send(.ChartHover { idx: .Some(hr.point_idx), anchor_x: hr.anchor_x, anchor_y: hr.anchor_y })
+                    let hover_changed = match hit {
+                        .Some(hr) => !(prev_hover is .Some(ph) && ph == hr.point_idx)
+                        .None => prev_hover is .Some(_)
+                    }
+                    if hover_changed {
+                        return match hit {
+                            .Some(hr) => .Send(.ChartHover { idx: .Some(hr.point_idx), anchor_x: hr.anchor_x, anchor_y: hr.anchor_y })
+                            .None => .Send(.ChartHover { idx: .None, anchor_x: 0.0, anchor_y: 0.0 })
                         }
-                        .None => {
-                            if prev_hover is .None {
-                                return .Pass
-                            }
-                            .Send(.ChartHover { idx: .None, anchor_x: 0.0, anchor_y: 0.0 })
-                        }
+                    }
+                    let nx = clamp_f32(ev.x / eff_w, 0.0, 1.0)
+                    let ny = clamp_f32(ev.y / eff_h, 0.0, 1.0)
+                    let cx = (nx * 32.0).to_i32()
+                    let cy = (ny * 32.0).to_i32()
+                    if cx != prev_cx || cy != prev_cy {
+                        .Send(.PointerMove { nx, ny })
+                    } else {
+                        .Pass
                     }
                 }
                 .Leave => {

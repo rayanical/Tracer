@@ -47,6 +47,8 @@ pub struct DatasetTabState {
     pub current_query: engine.AggregateQuery
     pub current_chart: Option<engine.AggregateResult> = .None
     pub active_filters: Vec<engine.FilterSpec> = []
+    pub active_kpis: Vec<engine.QuickStat> = []
+    pub recent_turns: Vec<str> = []
     pub insights: Vec<ai.InsightItem> = []
     pub lens_caption: str = ""
     pub lens_backend: str = "local"
@@ -76,10 +78,23 @@ pub struct TableCache {
     pub pending_offset: Option<u64> = .None
     pub sort_col: str = ""
     pub sort_desc: bool = false
-    pub vlist: ui.VList = ui.VList.from(0u64, 0u64, [], [], 560.0, 120.0)
+    pub vlist: ui.VList = ui.VList.from(0u64, 0u64, [], [], 570.0, 120.0)
     pub vlist_rows: u64 = 0u64
     pub vlist_base: u64 = 0u64
-    pub vlist_view_h: f32 = 560.0
+    pub vlist_view_h: f32 = 570.0
+}
+
+pub fn TableCache.set_view_h(mut tc: TableCache, eff_h: f32) {
+    let clamped = if eff_h >= TABLE_ROW_HEIGHT { eff_h } else { TABLE_ROW_HEIGHT }
+    if (clamped - tc.vlist_view_h).abs() < 1.0 { return }
+    let prev_off = tc.vlist.offset()
+    tc.vlist_view_h = clamped
+    if tc.vlist_rows > 0u64 {
+        let heights = Vec.filled<i64>(tc.vlist_rows, ui.engine.units(TABLE_ROW_HEIGHT))
+        let heads = Vec.filled<bool>(tc.vlist_rows, false)
+        tc.vlist = ui.VList.from(tc.vlist_rows, 0u64, heights, heads, tc.vlist_view_h, 120.0)
+        let _ = tc.vlist.scroll_to(prev_off)
+    }
 }
 
 pub fn TableCache.reset(mut tc: TableCache, dataset_id: str, total_rows: u64, columns: Vec<str>) {
@@ -183,6 +198,7 @@ pub enum Msg {
     ExcludePoint { col: str, value: str }
     InspectPointRows { col: str, value: str }
     InspectHeadlineInsight
+    DrilldownScrollBy { dy: f32 }
     CloseDrilldown
 
     // Virtualized 1M+ row table
@@ -253,6 +269,7 @@ pub struct AppState {
     pub drilldown_title: str = ""
     pub drilldown_page: Option<engine.RowPage> = .None
     pub drilldown_loading: bool = false
+    pub drilldown_scroll_y: f32 = 0.0
 
     // Floating Raycast prompt pill
     pub prompt_text: str = ""
@@ -291,9 +308,13 @@ pub struct AppState {
     pub pending_db: Vec<WorkerCmd> = []
     pub pending_ai: Vec<AiCmd> = []
 
-    // Cursor-reactive studio light rig & smooth physical chart morphing
+    // Cursor-reactive studio light rig, smooth physical chart morphing, sidebar & hover springs
     pub light_rig: LightRig = LightRig.new()
     pub chart_morph: ChartMorph = ChartMorph.new()
+    pub sidebar_w: Spring1D = Spring1D { value: 220.0, target: 220.0, velocity: 0.0, stiffness: 360.0, damping: 36.0 }
+    pub hover_t: Spring1D = Spring1D { value: 0.0, target: 0.0, velocity: 0.0, stiffness: 320.0, damping: 30.0 }
+    pub tip_x: Spring1D = Spring1D { value: 0.0, target: 0.0, velocity: 0.0, stiffness: 300.0, damping: 28.0 }
+    pub tip_y: Spring1D = Spring1D { value: 0.0, target: 0.0, velocity: 0.0, stiffness: 300.0, damping: 28.0 }
     pub last_pointer_cell_x: i32 = -1
     pub last_pointer_cell_y: i32 = -1
     pub shader_installed: bool = false
@@ -301,6 +322,17 @@ pub struct AppState {
     // Monotonic stamp for memo invalidation
     pub ui_rev: u64 = 1u64
     pub now_ns: u64 = 0u64
+    pub last_anim_ns: u64 = 0u64
+    pub ui_anim_until_ns: u64 = 0u64
+}
+
+pub fn AppState.pulse_ui_anim(mut s: AppState, duration_ms: u64) {
+    if s.light_rig.reduce_motion || s.now_ns == 0u64 { return }
+    let target = s.now_ns + duration_ms * 1_000_000u64
+    if target > s.ui_anim_until_ns {
+        s.ui_anim_until_ns = target
+    }
+    s.light_rig.last_input_ns = s.now_ns
 }
 
 pub fn AppState.has_pending_work(s: AppState) -> bool {
@@ -309,11 +341,22 @@ pub fn AppState.has_pending_work(s: AppState) -> bool {
 }
 
 pub fn AppState.is_fast_animating(s: AppState) -> bool {
-    !s.light_rig.reduce_motion && (s.chart_morph.active || s.light_rig.needs_fast_frames())
+    !s.light_rig.reduce_motion
+        && (s.chart_morph.active
+            || s.light_rig.needs_fast_frames()
+            || s.sidebar_w.is_moving()
+            || s.hover_t.is_moving()
+            || s.tip_x.is_moving()
+            || s.tip_y.is_moving()
+            || (s.now_ns > 0u64 && s.now_ns < s.ui_anim_until_ns))
 }
 
 pub fn AppState.light_x(s: AppState) -> f32 {
     s.light_rig.cursor_x.value
+}
+
+pub fn AppState.light_y(s: AppState) -> f32 {
+    s.light_rig.cursor_y.value
 }
 
 pub fn AppState.light_phase(s: AppState) -> f32 {
@@ -327,27 +370,41 @@ pub fn AppState.sync_reduce_motion(mut s: AppState, reduce: bool) {
         s.light_rig.cursor_y.snap(LIGHT_DEFAULT_Y)
         s.light_rig.ambient_phase = 0.0
         s.chart_morph.from_points = []
+        s.chart_morph.match_map = []
         s.chart_morph.progress.snap(1.0)
         s.chart_morph.active = false
+        s.chart_morph.baseline_grow = false
+        s.sidebar_w.snap(if s.sidebar_open { SIDEBAR_W } else { 0.0 })
+        s.hover_t.snap(if s.hover_point is .Some(_) { 1.0 } else { 0.0 })
+        s.tip_x.snap(s.hover_anchor_x)
+        s.tip_y.snap(s.hover_anchor_y)
+        s.ui_anim_until_ns = 0u64
     } else {
         s.light_rig.last_input_ns = s.now_ns
         s.light_rig.last_tick_ns = s.now_ns
+        s.last_anim_ns = s.now_ns
     }
     s.bump_rev()
 }
 
 pub fn AppState.step_animations(mut s: AppState, now_ns: u64) -> bool {
-    let prev_ns = s.light_rig.last_tick_ns
+    let prev_ns = s.last_anim_ns
+    s.last_anim_ns = now_ns
     let dt: f32 = if prev_ns > 0u64 && now_ns > prev_ns {
         let elapsed = (now_ns - prev_ns).to_f64() / 1_000_000_000.0
         let raw = elapsed.to_f32()
-        if raw < 0.001 { 0.001 } else if raw > 0.04 { 0.04 } else { raw }
+        if raw < 0.004 { 0.004 } else if raw > 0.04 { 0.04 } else { raw }
     } else {
         0.016
     }
     let light_dirty = s.light_rig.step(now_ns)
     let morph_dirty = s.chart_morph.step(dt)
-    if light_dirty || morph_dirty {
+    let sb_dirty = s.sidebar_w.step(dt)
+    let ht_dirty = s.hover_t.step(dt)
+    let tx_dirty = s.tip_x.step(dt)
+    let ty_dirty = s.tip_y.step(dt)
+    let ui_burst = !s.light_rig.reduce_motion && now_ns > 0u64 && now_ns < s.ui_anim_until_ns
+    if light_dirty || morph_dirty || sb_dirty || ht_dirty || tx_dirty || ty_dirty || ui_burst {
         s.bump_rev()
         true
     } else {
@@ -449,6 +506,43 @@ priv fn push_undo(mut tab: DatasetTabState) {
     tab.future.clear()
 }
 
+priv fn invalidate_inflight(mut s: AppState) {
+    s.query_gen = s.alloc_gen()
+    s.table_gen = s.alloc_gen()
+    s.drill_gen = s.alloc_gen()
+    s.ai_gen = s.alloc_gen()
+    s.query_busy = false
+    s.table_busy = false
+    s.drilldown_loading = false
+    s.ai_busy = false
+}
+
+priv fn push_recent_turn(mut tab: DatasetTabState, line: str) {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return }
+    let kept = if trimmed.len() > 140u64 {
+        truncate_middle_safe(trimmed, 140u64)
+    } else {
+        trimmed
+    }
+    if tab.recent_turns.len() >= 3u64 {
+        tab.recent_turns.drop_front(1u64)
+    }
+    tab.recent_turns.push(kept)
+}
+
+priv fn is_valid_api_key(k: str) -> bool {
+    if k.is_empty() { return false }
+    let bs = std.bytes.of_str(k)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
 priv fn schedule_active_query(mut s: AppState, idx: u64, need_insights: bool) {
     if idx >= s.tabs.len() { return }
     let q = s.tabs[idx].current_query.clone()
@@ -458,6 +552,7 @@ priv fn schedule_active_query(mut s: AppState, idx: u64, need_insights: bool) {
     s.query_busy = true
     s.tabs[idx].chart_gen += 1u64
     s.hover_point = .None
+    if s.light_rig.reduce_motion { s.hover_t.snap(0.0) } else { s.hover_t.target = 0.0 }
     s.active_popover = .None
     s.point_action_idx = .None
     s.bump_rev()
@@ -502,6 +597,7 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
         .ImportOk { gen, meta, overview, chart, insights, table_page } => {
             if s.pending_db_count > 0u64 { s.pending_db_count -= 1u64 }
             if gen == s.import_gen { s.import_busy = false }
+            invalidate_inflight(mut s)
             let cols: Vec<str> = []
             for c in meta.columns { cols.push(c.key.clone()) }
             let tab = DatasetTabState {
@@ -510,6 +606,8 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
                 current_query: overview.query.clone(),
                 current_chart: move chart,
                 active_filters: [],
+                active_kpis: overview.stats.clone(),
+                recent_turns: [],
                 insights: move insights,
                 lens_caption: "",
                 lens_backend: "local",
@@ -527,7 +625,9 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             s.view_mode = .Chart
             s.active_popover = .None
             s.hover_point = .None
+            s.hover_t.snap(0.0)
             s.drilldown_open = false
+            s.drilldown_scroll_y = 0.0
             s.table_cache.sort_col = ""
             s.table_cache.sort_desc = false
             s.table_cache.reset(meta.id.clone(), meta.row_count, cols)
@@ -546,7 +646,7 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
         .DatasetRemoved { .. } => {
             s.bump_rev()
         }
-        .QueryOk { gen, chart, insights } => {
+        .QueryOk { gen, chart, kpis, insights } => {
             if s.pending_db_count > 0u64 { s.pending_db_count -= 1u64 }
             if gen < s.query_gen { return }
             s.query_busy = false
@@ -555,6 +655,9 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
                 s.chart_morph.begin(prev_chart, chart.clone(), s.light_rig.reduce_motion)
                 s.tabs[idx].current_chart = .Some(move chart)
                 s.tabs[idx].chart_gen += 1u64
+                if !kpis.is_empty() {
+                    s.tabs[idx].active_kpis = move kpis
+                }
                 if move insights is .Some(list) {
                     s.tabs[idx].insights = move list
                 }
@@ -568,9 +671,11 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             s.show_toast("Query error: ${message}", true)
             s.bump_rev()
         }
-        .TableWindowOk { gen, page } => {
+        .TableWindowOk { gen, dataset_id, page } => {
             if s.pending_db_count > 0u64 { s.pending_db_count -= 1u64 }
             if gen < s.table_gen { return }
+            let .Some(idx) = s.active_idx else { return }
+            if idx >= s.tabs.len() || s.tabs[idx].meta.id != dataset_id { return }
             s.table_busy = false
             s.table_cache.apply_page(move page)
             s.bump_rev()
@@ -583,12 +688,15 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             s.show_toast("Table error: ${message}", true)
             s.bump_rev()
         }
-        .DrilldownOk { gen, title, page } => {
+        .DrilldownOk { gen, dataset_id, title, page } => {
             if s.pending_db_count > 0u64 { s.pending_db_count -= 1u64 }
             if gen < s.drill_gen { return }
+            let .Some(idx) = s.active_idx else { return }
+            if idx >= s.tabs.len() || s.tabs[idx].meta.id != dataset_id { return }
             s.drilldown_loading = false
             s.drilldown_title = title
             s.drilldown_page = .Some(move page)
+            s.drilldown_scroll_y = 0.0
             s.drilldown_open = true
             s.bump_rev()
         }
@@ -599,15 +707,26 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
             s.show_toast("Inspect failed: ${message}", true)
             s.bump_rev()
         }
+        .DbError { message } => {
+            s.pending_db_count = 0u64
+            s.import_busy = false
+            s.query_busy = false
+            s.table_busy = false
+            s.drilldown_loading = false
+            s.show_toast(message, true)
+            s.bump_rev()
+        }
         .ExportDone { message, is_error } => {
             if s.pending_db_count > 0u64 { s.pending_db_count -= 1u64 }
             s.show_toast(message, is_error)
             s.bump_rev()
         }
-        .AiPlanned { gen, answer } => {
+        .AiPlanned { gen, dataset_id, answer } => {
             if s.pending_ai_count > 0u64 { s.pending_ai_count -= 1u64 }
             if gen < s.ai_gen { return }
             s.ai_busy = false
+            let .Some(idx) = s.active_idx else { return }
+            if idx >= s.tabs.len() || s.tabs[idx].meta.id != dataset_id { return }
             s.ai_calls_count += 1u64
             apply_planned_answer(mut s, move answer)
             s.bump_rev()
@@ -619,6 +738,9 @@ pub fn apply_worker_event(mut s: AppState, move ev: WorkerEvent) {
 pub fn apply_planned_answer(mut s: AppState, move ans: ai.PlannedAnswer) {
     let .Some(idx) = s.active_idx else { return }
     if idx >= s.tabs.len() { return }
+    if ans.command is .SetQuery(qcheck) && !qcheck.dataset_id.is_empty() && qcheck.dataset_id != s.tabs[idx].meta.id {
+        return
+    }
     let prev_view = s.view_mode
 
     if !(ans.command is .ExplainOnly) {
@@ -635,6 +757,9 @@ pub fn apply_planned_answer(mut s: AppState, move ans: ai.PlannedAnswer) {
 
     s.tabs[idx].lens_caption = ans.caption.clone()
     s.tabs[idx].lens_backend = ans.backend.clone()
+    if !ans.caption.is_empty() {
+        push_recent_turn(mut s.tabs[idx], ans.caption.clone())
+    }
     if !ans.follow_ups.is_empty() {
         let fups: Vec<str> = []
         for i in 0..ans.follow_ups.len() {
@@ -680,8 +805,8 @@ pub fn apply_planned_answer(mut s: AppState, move ans: ai.PlannedAnswer) {
             need_query = true
         }
         .SetSort { by, desc } => {
-            let _ = desc
             s.tabs[idx].current_query.sort_by = by
+            s.tabs[idx].current_query.sort_desc = desc
             need_query = true
         }
         .SetLimit(lim) => {
@@ -707,6 +832,7 @@ pub fn apply_planned_answer(mut s: AppState, move ans: ai.PlannedAnswer) {
         schedule_active_query(mut s, idx, false)
     }
     if need_table {
+        let _ = s.table_cache.vlist.scroll_to(0i64)
         schedule_table_window(mut s, idx, 0u64)
     }
 }
@@ -723,11 +849,33 @@ pub fn handle_msg(
     ui.desktop.Host,
     ui.desktop.CredentialHost,
 } {
+    let pulse_slab = !(msg is .Noop)
+        && !(msg is .AnimTick)
+        && !(msg is .PollWorkers)
+        && !(msg is .PollDrop)
+        && !(msg is .PointerMove { .. })
+        && !(msg is .ChartHover { .. })
+        && !(msg is .TableScrollBy { .. })
+        && !(msg is .TableScrollToRow(_))
+        && !(msg is .DrilldownScrollBy { .. })
+        && !(msg is .PromptTextChanged(_))
+        && !(msg is .OnboardingKeyChanged(_))
+        && !(msg is .SettingsKeyChanged(_))
+        && !(msg is .WindowChanged(_))
+    if pulse_slab {
+        s.pulse_ui_anim(340u64)
+    }
     match move msg {
         .Noop => {}
 
         .ToggleSidebar => {
             s.sidebar_open = !s.sidebar_open
+            let target_w = if s.sidebar_open { SIDEBAR_W } else { 0.0 }
+            if s.light_rig.reduce_motion {
+                s.sidebar_w.snap(target_w)
+            } else {
+                s.sidebar_w.target = target_w
+            }
             s.bump_rev()
         }
         .SetViewMode(mode) => {
@@ -768,6 +916,7 @@ pub fn handle_msg(
         }
         .SelectDataset(idx) => {
             if idx < s.tabs.len() {
+                invalidate_inflight(mut s)
                 let prev_chart = s.active_chart()
                 let next_chart = s.tabs[idx].current_chart.clone()
                 if move next_chart is .Some(nc) {
@@ -777,31 +926,68 @@ pub fn handle_msg(
                 s.active_popover = .None
                 s.point_action_idx = .None
                 s.hover_point = .None
+                s.hover_t.snap(0.0)
                 s.drilldown_open = false
-                sync_table_cache_for_tab(mut s, idx)
+                s.drilldown_scroll_y = 0.0
+                if s.view_mode == .Table {
+                    sync_table_cache_for_tab(mut s, idx)
+                }
                 s.bump_rev()
             }
         }
         .CloseDataset(idx) => {
             if idx >= s.tabs.len() { return }
             let removed_id = s.tabs[idx].meta.id.clone()
+            let cur_active = s.active_idx
             let kept: Vec<DatasetTabState> = []
             for i in 0..s.tabs.len() {
                 if i != idx { kept.push(s.tabs[i].clone()) }
             }
             s.tabs = move kept
             queue_db(mut s, .RemoveDataset { dataset_id: removed_id })
-            s.active_popover = .None
-            s.point_action_idx = .None
-            s.hover_point = .None
-            s.drilldown_open = false
             if s.tabs.is_empty() {
+                invalidate_inflight(mut s)
                 s.active_idx = .None
+                s.active_popover = .None
+                s.point_action_idx = .None
+                s.hover_point = .None
+                s.hover_t.snap(0.0)
+                s.drilldown_open = false
+                s.drilldown_scroll_y = 0.0
                 s.table_cache.reset("", 0u64, [])
             } else {
-                let next_idx = if idx >= s.tabs.len() { s.tabs.len() - 1u64 } else { idx }
-                s.active_idx = .Some(next_idx)
-                sync_table_cache_for_tab(mut s, next_idx)
+                match cur_active {
+                    .Some(cur) => {
+                        if idx < cur {
+                            // Closed a background tab before active tab: shift index down, keep active view intact!
+                            s.active_idx = .Some(cur - 1u64)
+                        } else if idx == cur {
+                            // Closed the active tab: clamp and refresh active overlay/table state
+                            invalidate_inflight(mut s)
+                            s.active_popover = .None
+                            s.point_action_idx = .None
+                            s.hover_point = .None
+                            s.hover_t.snap(0.0)
+                            s.drilldown_open = false
+                            s.drilldown_scroll_y = 0.0
+                            let next_idx = if cur >= s.tabs.len() { s.tabs.len() - 1u64 } else { cur }
+                            s.active_idx = .Some(next_idx)
+                            if s.view_mode == .Table {
+                                sync_table_cache_for_tab(mut s, next_idx)
+                            }
+                        } else {
+                            // Closed a background tab after active tab: keep active_idx & view untouched!
+                            s.active_idx = .Some(cur)
+                        }
+                    }
+                    .None => {
+                        invalidate_inflight(mut s)
+                        s.active_idx = .Some(0u64)
+                        if s.view_mode == .Table {
+                            sync_table_cache_for_tab(mut s, 0u64)
+                        }
+                    }
+                }
             }
             s.bump_rev()
         }
@@ -854,6 +1040,7 @@ pub fn handle_msg(
                 for c in s.tabs[idx].meta.columns {
                     if c.key == s.tabs[idx].current_query.x_axis_key && c.role == .Temporal {
                         s.tabs[idx].current_query.sort_by = .Label
+                        s.tabs[idx].current_query.sort_desc = false
                     }
                 }
             }
@@ -869,6 +1056,13 @@ pub fn handle_msg(
             s.tabs[idx].current_query.title = ""
             if s.tabs[idx].current_query.compare_by == x_key {
                 s.tabs[idx].current_query.compare_by = ""
+            }
+            for c in s.tabs[idx].meta.columns {
+                if c.key == x_key && (c.role == .Temporal || c.role == .Metric) {
+                    s.tabs[idx].current_query.sort_by = .Label
+                    s.tabs[idx].current_query.sort_desc = false
+                    break
+                }
             }
             // Avoid x == y measure collision
             let kept_y: Vec<str> = []
@@ -926,6 +1120,7 @@ pub fn handle_msg(
             if idx >= s.tabs.len() { return }
             push_undo(mut s.tabs[idx])
             s.tabs[idx].current_query.sort_by = sb
+            s.tabs[idx].current_query.sort_desc = sb == .Value
             s.active_popover = .None
             schedule_active_query(mut s, idx, false)
         }
@@ -956,6 +1151,7 @@ pub fn handle_msg(
             }
             s.tabs[idx].active_filters = move kept
             s.tabs[idx].lens_caption = "Removed filter · ⌘Z to undo"
+            let _ = s.table_cache.vlist.scroll_to(0i64)
             schedule_active_query(mut s, idx, false)
             schedule_table_window(mut s, idx, 0u64)
         }
@@ -965,6 +1161,7 @@ pub fn handle_msg(
             push_undo(mut s.tabs[idx])
             s.tabs[idx].active_filters.clear()
             s.tabs[idx].lens_caption = "Cleared filters"
+            let _ = s.table_cache.vlist.scroll_to(0i64)
             schedule_active_query(mut s, idx, false)
             schedule_table_window(mut s, idx, 0u64)
         }
@@ -977,6 +1174,7 @@ pub fn handle_msg(
             s.tabs[idx].lens_caption = ""
             s.tabs[idx].follow_ups = s.tabs[idx].overview.follow_ups.clone()
             s.view_mode = .Chart
+            let _ = s.table_cache.vlist.scroll_to(0i64)
             schedule_active_query(mut s, idx, false)
             schedule_table_window(mut s, idx, 0u64)
         }
@@ -994,6 +1192,7 @@ pub fn handle_msg(
             s.tabs[idx].current_query = move snap.query
             s.tabs[idx].active_filters = move snap.filters
             s.tabs[idx].lens_caption = move snap.caption
+            let _ = s.table_cache.vlist.scroll_to(0i64)
             schedule_active_query(mut s, idx, false)
             schedule_table_window(mut s, idx, 0u64)
         }
@@ -1011,6 +1210,7 @@ pub fn handle_msg(
             s.tabs[idx].current_query = move snap.query
             s.tabs[idx].active_filters = move snap.filters
             s.tabs[idx].lens_caption = move snap.caption
+            let _ = s.table_cache.vlist.scroll_to(0i64)
             schedule_active_query(mut s, idx, false)
             schedule_table_window(mut s, idx, 0u64)
         }
@@ -1018,13 +1218,37 @@ pub fn handle_msg(
         // Hover deduplication: never mutate state or bump revision when the hovered bar/point hasn't changed!
         .ChartHover { idx, anchor_x, anchor_y } => {
             if idx == s.hover_point { return }
+            let prev = s.hover_point
             s.hover_point = idx
             s.hover_anchor_x = anchor_x
             s.hover_anchor_y = anchor_y
-            if idx is .Some(_) {
-                let nx = anchor_x / 1000.0
-                let ny = anchor_y / 460.0
-                s.light_rig.on_pointer(nx, ny, s.now_ns)
+            match idx {
+                .Some(_) => {
+                    if prev is .None || s.light_rig.reduce_motion {
+                        // Snap tooltip on first reveal so it never swoops in from (0, 0)
+                        s.tip_x.snap(anchor_x)
+                        s.tip_y.snap(anchor_y)
+                    } else {
+                        // Glide smoothly between adjacent bars/points
+                        s.tip_x.target = anchor_x
+                        s.tip_y.target = anchor_y
+                    }
+                    if s.light_rig.reduce_motion {
+                        s.hover_t.snap(1.0)
+                    } else {
+                        s.hover_t.target = 1.0
+                    }
+                    let nx = anchor_x / 1000.0
+                    let ny = anchor_y / 460.0
+                    s.light_rig.on_pointer(nx, ny, s.now_ns)
+                }
+                .None => {
+                    if s.light_rig.reduce_motion {
+                        s.hover_t.snap(0.0)
+                    } else {
+                        s.hover_t.target = 0.0
+                    }
+                }
             }
             s.bump_rev()
         }
@@ -1042,6 +1266,7 @@ pub fn handle_msg(
             s.tabs[idx].active_filters.push(engine.FilterSpec { column: col.clone(), op: .Eq, value: value.clone() })
             s.tabs[idx].lens_caption = "Filtered ${col_display_label(s.tabs[idx].meta, col)} = ${value}"
             s.active_popover = .None
+            let _ = s.table_cache.vlist.scroll_to(0i64)
             schedule_active_query(mut s, idx, false)
             schedule_table_window(mut s, idx, 0u64)
         }
@@ -1052,6 +1277,7 @@ pub fn handle_msg(
             s.tabs[idx].active_filters.push(engine.FilterSpec { column: col.clone(), op: .Neq, value: value.clone() })
             s.tabs[idx].lens_caption = "Excluded ${col_display_label(s.tabs[idx].meta, col)} = ${value}"
             s.active_popover = .None
+            let _ = s.table_cache.vlist.scroll_to(0i64)
             schedule_active_query(mut s, idx, false)
             schedule_table_window(mut s, idx, 0u64)
         }
@@ -1062,14 +1288,55 @@ pub fn handle_msg(
             let filters = s.tabs[idx].active_filters.clone()
             let col_lbl = col_display_label(s.tabs[idx].meta, col)
             let title = if col.is_empty() { "Matching rows" } else { "${col_lbl} = ${value}" }
+            let is_missing = value == "(Missing)"
+            let is_others = false
+            let kept_labels: Vec<str> = []
+            let time_bucket: engine.TimeBucket = .None
+            if s.tabs[idx].current_chart is .Some(ch) {
+                time_bucket = ch.time_bucket
+                let matched_idx: Option<u64> = .None
+                if s.point_action_idx is .Some(pi) && pi < ch.points.len() && ch.points[pi].label == value {
+                    matched_idx = .Some(pi)
+                } else {
+                    for i in 0..ch.points.len() {
+                        if ch.points[i].label == value {
+                            matched_idx = .Some(i)
+                            break
+                        }
+                    }
+                }
+                if matched_idx is .Some(mi) {
+                    is_missing = is_missing || ch.points[mi].is_missing
+                    is_others = ch.points[mi].is_others
+                    if is_others {
+                        for p in ch.points {
+                            if !p.is_others {
+                                kept_labels.push(p.label.clone())
+                            }
+                        }
+                    }
+                }
+            }
             let gen = s.alloc_gen()
             s.drill_gen = gen
             s.drilldown_loading = true
             s.drilldown_title = title.clone()
+            s.drilldown_scroll_y = 0.0
             s.drilldown_open = true
             s.active_popover = .None
             s.bump_rev()
-            queue_db(mut s, .Drilldown { gen, dataset_id: ds_id, x_col: col, x_val: value, filters, title })
+            queue_db(mut s, .Drilldown {
+                gen,
+                dataset_id: ds_id,
+                x_col: col,
+                x_val: value,
+                is_missing,
+                is_others,
+                kept_labels,
+                time_bucket,
+                filters,
+                title,
+            })
         }
         .InspectHeadlineInsight => {
             let .Some(idx) = s.active_idx else { return }
@@ -1086,9 +1353,23 @@ pub fn handle_msg(
                 s.bump_rev()
             }
         }
+        .DrilldownScrollBy { dy } => {
+            if s.drilldown_page is .Some(pg) {
+                let row_h: f32 = 26.0
+                let total_h = pg.rows.len().to_f32() * row_h
+                let max_y = if total_h > 200.0 { total_h - 200.0 } else { 0.0 }
+                let raw = s.drilldown_scroll_y + dy
+                let clamped = if raw < 0.0 { 0.0 } else if raw > max_y { max_y } else { raw }
+                if (clamped - s.drilldown_scroll_y).abs() >= 1.0 {
+                    s.drilldown_scroll_y = clamped
+                    s.bump_rev()
+                }
+            }
+        }
         .CloseDrilldown => {
             s.drilldown_open = false
             s.drilldown_loading = false
+            s.drilldown_scroll_y = 0.0
             s.bump_rev()
         }
 
@@ -1199,8 +1480,8 @@ pub fn handle_msg(
         }
         .SaveOnboardingKey => {
             let k = s.onboarding_key_text.trim()
-            if k.is_empty() {
-                s.show_toast("Enter a Gemini API key or skip to stay local", true)
+            if !is_valid_api_key(k) {
+                s.show_toast("Enter a valid Gemini API key (no control chars) or skip to stay local", true)
                 s.bump_rev()
                 return
             }
@@ -1235,8 +1516,8 @@ pub fn handle_msg(
         .SaveSettingsKey => {
             let k = s.settings_key_text.trim()
             let is_gemini = s.ai_config.provider == .Gemini
-            if k.is_empty() {
-                s.show_toast(if is_gemini { "Paste a Gemini API key first" } else { "Paste an OpenAI API key first" }, true)
+            if !is_valid_api_key(k) {
+                s.show_toast(if is_gemini { "Enter a valid Gemini API key (no control chars)" } else { "Enter a valid OpenAI API key (no control chars)" }, true)
                 s.bump_rev()
                 return
             }
@@ -1306,10 +1587,19 @@ pub fn handle_msg(
 
         .WindowChanged(info) => {
             s.light_rig.on_focus(info.focused, s.now_ns)
+            if info.h > 100.0 {
+                let body_h = if info.h > TITLEBAR_H { info.h - TITLEBAR_H } else { 320.0 }
+                let avail_h = body_h - 92.0
+                let box_h = if avail_h - 68.0 > 240.0 { avail_h - 68.0 } else { 240.0 }
+                let list_h = if box_h > 58.0 { box_h - 40.0 } else { 180.0 }
+                let snapped = (list_h / TABLE_ROW_HEIGHT).to_u64().to_f32() * TABLE_ROW_HEIGHT
+                let eff_list_h = if snapped >= TABLE_ROW_HEIGHT { snapped } else { list_h }
+                s.table_cache.set_view_h(eff_list_h)
+            }
         }
         .PointerMove { nx, ny } => {
-            let cx = (nx * 64.0).to_i32()
-            let cy = (ny * 64.0).to_i32()
+            let cx = (nx * 32.0).to_i32()
+            let cy = (ny * 32.0).to_i32()
             if cx != s.last_pointer_cell_x || cy != s.last_pointer_cell_y {
                 s.last_pointer_cell_x = cx
                 s.last_pointer_cell_y = cy
@@ -1346,6 +1636,8 @@ priv fn submit_prompt_text(mut s: AppState, prompt: str) {
     let meta = s.tabs[idx].meta.clone()
     let cur_q = s.tabs[idx].current_query.clone()
     let filters = s.tabs[idx].active_filters.clone()
+    let turns = s.tabs[idx].recent_turns.clone()
+    push_recent_turn(mut s.tabs[idx], "User: ${prompt}")
 
     if s.ai_config.enabled && s.ai_config.has_active_key() {
         let gen = s.alloc_gen()
@@ -1360,6 +1652,7 @@ priv fn submit_prompt_text(mut s: AppState, prompt: str) {
             prompt: prompt.clone(),
             current_query: .Some(move cur_q),
             active_filters: move filters,
+            recent_turns: move turns,
         })
     } else {
         let ans = ai.plan_lens_local(meta, prompt, .Some(move cur_q), filters)
@@ -1372,16 +1665,16 @@ priv fn submit_prompt_text(mut s: AppState, prompt: str) {
 pub fn hydrate_keychain(mut s: AppState) needs { ui.desktop.CredentialHost } {
     let gres = try ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, KEYCHAIN_GEMINI_ACCOUNT)
     if gres is .Ok(gbytes) {
-        let gkey = std.text.from_utf8(gbytes) ?? ""
-        if !gkey.is_empty() {
+        let gkey = (std.text.from_utf8(gbytes) ?? "").trim()
+        if is_valid_api_key(gkey) {
             s.ai_config.gemini_api_key = gkey
             s.gemini_key_saved = true
         }
     }
     let ores = try ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
     if ores is .Ok(obytes) {
-        let okey = std.text.from_utf8(obytes) ?? ""
-        if !okey.is_empty() {
+        let okey = (std.text.from_utf8(obytes) ?? "").trim()
+        if is_valid_api_key(okey) {
             s.ai_config.api_key = okey
             s.api_key_saved = true
         }

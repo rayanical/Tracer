@@ -75,3 +75,25 @@ test "duckdb syntax error returns clean DuckError instead of trapping" {
         }
     }
 }
+
+test "duckdb handles TIMESTAMP_S/MS/NS, huge double, NaN/Inf, and UBIGINT max safely" {
+    provide { Native } {
+        let db = Database.open(OpenConfig {})?
+        defer db.close()
+        let res = db.query("SELECT TIMESTAMP '2026-03-04 05:06:07'::TIMESTAMP_S, TIMESTAMP '2026-03-04 05:06:07'::TIMESTAMP_MS, TIMESTAMP '2026-03-04 05:06:07'::TIMESTAMP_NS, CAST(1e30 AS DOUBLE), CAST('NaN' AS DOUBLE), CAST('Inf' AS DOUBLE), CAST(18446744073709551615 AS UBIGINT)")?
+        defer res.close()
+        assert res.row_count() == 1
+        assert res.col_kind(0) == .Timestamp
+        assert res.col_kind(1) == .Timestamp
+        assert res.col_kind(2) == .Timestamp
+        assert res.get_str(0, 0) == "2026-03-04T05:06:07"
+        assert res.get_str(1, 0) == "2026-03-04T05:06:07"
+        assert res.get_str(2, 0) == "2026-03-04T05:06:07"
+        assert !res.is_null(3, 0)
+        assert res.get_i64(3, 0) == 9223372036854775807
+        assert res.is_null(4, 0)
+        assert res.is_null(5, 0)
+        assert res.get_str(6, 0) == "18446744073709551615"
+        assert res.get_i64(6, 0) == 9223372036854775807
+    }
+}

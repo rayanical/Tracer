@@ -139,6 +139,31 @@ static void format_double_clean(double v, char *buf, size_t cap) {
     snprintf(buf, cap, "%.15g", v);
 }
 
+static int64_t safe_double_to_i64(double v) {
+    if (isnan(v) || isinf(v)) return 0;
+    if (v >= 9223372036854775808.0) return INT64_MAX;
+    if (v < -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)v;
+}
+
+static void store_timestamp_micros(TracerColumn *col, uint64_t idx, int64_t micros) {
+    duckdb_timestamp ts;
+    ts.micros = micros;
+    duckdb_timestamp_struct tss = duckdb_from_timestamp(ts);
+    char tmp[128];
+    col->i64_vals[idx] = micros;
+    col->f64_vals[idx] = (double)micros;
+    if (tss.time.hour == 0 && tss.time.min == 0 && tss.time.sec == 0 && tss.time.micros == 0) {
+        snprintf(tmp, sizeof(tmp), "%04d-%02d-%02d",
+                 (int)tss.date.year, (int)tss.date.month, (int)tss.date.day);
+    } else {
+        snprintf(tmp, sizeof(tmp), "%04d-%02d-%02dT%02d:%02d:%02d",
+                 (int)tss.date.year, (int)tss.date.month, (int)tss.date.day,
+                 (int)tss.time.hour, (int)tss.time.min, (int)tss.time.sec);
+    }
+    col->str_vals[idx] = dup_cstr(tmp);
+}
+
 static void free_result_internal(TracerResult *res) {
     if (!res) return;
     for (uint64_t c = 0; c < res->col_count; c++) {
@@ -295,7 +320,7 @@ static TracerResult *materialize_result(duckdb_result *raw) {
                     }
                     case DUCKDB_TYPE_UBIGINT: {
                         uint64_t v = ((uint64_t *)data)[r];
-                        col->i64_vals[idx] = (int64_t)v;
+                        col->i64_vals[idx] = v > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)v;
                         col->f64_vals[idx] = (double)v;
                         snprintf(tmp, sizeof(tmp), "%" PRIu64, v);
                         col->str_vals[idx] = dup_cstr(tmp);
@@ -307,7 +332,7 @@ static TracerResult *materialize_result(duckdb_result *raw) {
                             col->valid[idx] = 0;
                         } else {
                             col->f64_vals[idx] = v;
-                            col->i64_vals[idx] = (int64_t)v;
+                            col->i64_vals[idx] = safe_double_to_i64(v);
                             format_double_clean(v, tmp, sizeof(tmp));
                             col->str_vals[idx] = dup_cstr(tmp);
                         }
@@ -319,7 +344,7 @@ static TracerResult *materialize_result(duckdb_result *raw) {
                             col->valid[idx] = 0;
                         } else {
                             col->f64_vals[idx] = v;
-                            col->i64_vals[idx] = (int64_t)v;
+                            col->i64_vals[idx] = safe_double_to_i64(v);
                             format_double_clean(v, tmp, sizeof(tmp));
                             col->str_vals[idx] = dup_cstr(tmp);
                         }
@@ -328,19 +353,27 @@ static TracerResult *materialize_result(duckdb_result *raw) {
                     case DUCKDB_TYPE_HUGEINT: {
                         duckdb_hugeint h = ((duckdb_hugeint *)data)[r];
                         double v = duckdb_hugeint_to_double(h);
-                        col->f64_vals[idx] = v;
-                        col->i64_vals[idx] = (int64_t)v;
-                        format_double_clean(v, tmp, sizeof(tmp));
-                        col->str_vals[idx] = dup_cstr(tmp);
+                        if (isnan(v) || isinf(v)) {
+                            col->valid[idx] = 0;
+                        } else {
+                            col->f64_vals[idx] = v;
+                            col->i64_vals[idx] = safe_double_to_i64(v);
+                            format_double_clean(v, tmp, sizeof(tmp));
+                            col->str_vals[idx] = dup_cstr(tmp);
+                        }
                         break;
                     }
                     case DUCKDB_TYPE_UHUGEINT: {
                         duckdb_uhugeint h = ((duckdb_uhugeint *)data)[r];
                         double v = duckdb_uhugeint_to_double(h);
-                        col->f64_vals[idx] = v;
-                        col->i64_vals[idx] = (int64_t)v;
-                        format_double_clean(v, tmp, sizeof(tmp));
-                        col->str_vals[idx] = dup_cstr(tmp);
+                        if (isnan(v) || isinf(v)) {
+                            col->valid[idx] = 0;
+                        } else {
+                            col->f64_vals[idx] = v;
+                            col->i64_vals[idx] = safe_double_to_i64(v);
+                            format_double_clean(v, tmp, sizeof(tmp));
+                            col->str_vals[idx] = dup_cstr(tmp);
+                        }
                         break;
                     }
                     case DUCKDB_TYPE_DECIMAL: {
@@ -363,10 +396,14 @@ static TracerResult *materialize_result(duckdb_result *raw) {
                                 v = 0.0;
                                 break;
                         }
-                        col->f64_vals[idx] = v;
-                        col->i64_vals[idx] = (int64_t)v;
-                        format_double_clean(v, tmp, sizeof(tmp));
-                        col->str_vals[idx] = dup_cstr(tmp);
+                        if (isnan(v) || isinf(v)) {
+                            col->valid[idx] = 0;
+                        } else {
+                            col->f64_vals[idx] = v;
+                            col->i64_vals[idx] = safe_double_to_i64(v);
+                            format_double_clean(v, tmp, sizeof(tmp));
+                            col->str_vals[idx] = dup_cstr(tmp);
+                        }
                         break;
                     }
                     case DUCKDB_TYPE_DATE: {
@@ -381,18 +418,40 @@ static TracerResult *materialize_result(duckdb_result *raw) {
                     case DUCKDB_TYPE_TIMESTAMP:
                     case DUCKDB_TYPE_TIMESTAMP_TZ: {
                         duckdb_timestamp ts = ((duckdb_timestamp *)data)[r];
-                        duckdb_timestamp_struct tss = duckdb_from_timestamp(ts);
-                        col->i64_vals[idx] = ts.micros;
-                        col->f64_vals[idx] = (double)ts.micros;
-                        if (tss.time.hour == 0 && tss.time.min == 0 && tss.time.sec == 0 && tss.time.micros == 0) {
-                            snprintf(tmp, sizeof(tmp), "%04d-%02d-%02d",
-                                     (int)tss.date.year, (int)tss.date.month, (int)tss.date.day);
+                        store_timestamp_micros(col, idx, ts.micros);
+                        break;
+                    }
+                    case DUCKDB_TYPE_TIMESTAMP_S: {
+                        duckdb_timestamp_s ts = ((duckdb_timestamp_s *)data)[r];
+                        if (!duckdb_is_finite_timestamp_s(ts) ||
+                            ts.seconds > INT64_MAX / 1000000LL ||
+                            ts.seconds < INT64_MIN / 1000000LL) {
+                            col->valid[idx] = 0;
                         } else {
-                            snprintf(tmp, sizeof(tmp), "%04d-%02d-%02dT%02d:%02d:%02d",
-                                     (int)tss.date.year, (int)tss.date.month, (int)tss.date.day,
-                                     (int)tss.time.hour, (int)tss.time.min, (int)tss.time.sec);
+                            store_timestamp_micros(col, idx, ts.seconds * 1000000LL);
                         }
-                        col->str_vals[idx] = dup_cstr(tmp);
+                        break;
+                    }
+                    case DUCKDB_TYPE_TIMESTAMP_MS: {
+                        duckdb_timestamp_ms ts = ((duckdb_timestamp_ms *)data)[r];
+                        if (!duckdb_is_finite_timestamp_ms(ts) ||
+                            ts.millis > INT64_MAX / 1000LL ||
+                            ts.millis < INT64_MIN / 1000LL) {
+                            col->valid[idx] = 0;
+                        } else {
+                            store_timestamp_micros(col, idx, ts.millis * 1000LL);
+                        }
+                        break;
+                    }
+                    case DUCKDB_TYPE_TIMESTAMP_NS: {
+                        duckdb_timestamp_ns ts = ((duckdb_timestamp_ns *)data)[r];
+                        if (!duckdb_is_finite_timestamp_ns(ts)) {
+                            col->valid[idx] = 0;
+                        } else {
+                            int64_t micros = ts.nanos / 1000LL;
+                            if (ts.nanos < 0 && (ts.nanos % 1000LL) != 0) micros -= 1;
+                            store_timestamp_micros(col, idx, micros);
+                        }
                         break;
                     }
                     case DUCKDB_TYPE_VARCHAR: {

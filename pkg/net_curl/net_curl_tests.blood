@@ -21,3 +21,42 @@ test "live curl refuses insecure plain http URL" {
         }
     }
 }
+
+test "HTTP header CRLF and control byte injection are rejected in Blood and C shim" {
+    provide { CurlNative, Live } {
+        let bad_headers = [
+            "X-Ok: 1\r\nX-Evil: 2",
+            "X-Ok: 1\nX-Evil: 2",
+            "X-Ok: 1\rX-Evil: 2",
+            "X-Ok: 1\tbad",
+        ]
+        for h in bad_headers {
+            let res = try HttpClient.send(HttpRequest {
+                method: "POST",
+                url: "https://example.com/v1/decisions",
+                headers: [h.clone()],
+                body: "{}",
+            })
+            assert res.is_err()
+            match res {
+                .Err(e) => assert e.message == "Invalid control character in HTTP header"
+                .Ok(_) => assert false
+            }
+        }
+
+        // Also verify the C shim rejects embedded CR even if called directly.
+        let err = alloc_zero_bytes(256)
+        let err_len: u64 = 0
+        let raw = CurlNative.request(
+            std.bytes.of_str("POST"),
+            std.bytes.of_str("https://example.com/v1/decisions"),
+            std.bytes.of_str("X-Test: a\rX-Injected: b"),
+            std.bytes.of_str("{}"),
+            5000,
+            mut err,
+            mut err_len,
+        )
+        assert raw is .None
+        assert decode_buf(err, err_len).contains("control character")
+    }
+}

@@ -143,19 +143,28 @@ priv fn linearize_srgb(v: f64) -> f64 {
     if v <= 0.04045 { v / 12.92 } else { v * v }
 }
 
-/// Compact human-readable numeric formatting (`1.2M`, `42.5K`, `$120`).
+/// Compact human-readable numeric formatting (`1.2M`, `42.5K`, `$120`, `0.0002`, `1e+308`).
 pub fn format_compact(val: f64, fmt: engine.ColumnFormat) -> str {
+    if val != val { return "NaN" }
+    if !is_finite_f64(val) {
+        return if val < 0.0 { "-Inf" } else { "Inf" }
+    }
     let neg = val < 0.0
     let av = if neg { -val } else { val }
     let sign = if neg { "-" } else { "" }
 
     if fmt == .Percentage {
         let pct = av * 100.0
-        return "${sign}${format_1dec(pct)}%"
+        if !is_finite_f64(pct) { return if neg { "-Inf%" } else { "Inf%" } }
+        return "${sign}${format_scaled(pct)}%"
     }
 
     let prefix = if fmt == .Currency { "$" } else { "" }
-    if av >= 1_000_000_000.0 {
+    if av >= 1e15 {
+        "${sign}${prefix}${format_scientific(av)}"
+    } else if av >= 1_000_000_000_000.0 {
+        "${sign}${prefix}${format_1dec(av / 1_000_000_000_000.0)}T"
+    } else if av >= 1_000_000_000.0 {
         "${sign}${prefix}${format_1dec(av / 1_000_000_000.0)}B"
     } else if av >= 1_000_000.0 {
         "${sign}${prefix}${format_1dec(av / 1_000_000.0)}M"
@@ -163,12 +172,24 @@ pub fn format_compact(val: f64, fmt: engine.ColumnFormat) -> str {
         "${sign}${prefix}${format_1dec(av / 1_000.0)}K"
     } else if av >= 100.0 || av == 0.0 {
         "${sign}${prefix}${format_1dec(av)}"
-    } else {
+    } else if av >= 0.01 {
         "${sign}${prefix}${format_2dec(av)}"
+    } else if av >= 0.0001 {
+        "${sign}${prefix}${format_4dec(av)}"
+    } else {
+        "${sign}${prefix}${format_scientific(av)}"
     }
 }
 
+priv fn format_scaled(av: f64) -> str {
+    if av >= 1e15 { return format_scientific(av) }
+    if av == 0.0 || av >= 0.1 { return format_1dec(av) }
+    if av >= 0.0001 { return format_4dec(av) }
+    format_scientific(av)
+}
+
 priv fn format_1dec(v: f64) -> str {
+    if !is_finite_f64(v) || v >= 1e15 { return format_scientific(v) }
     let scaled = (v * 10.0 + 0.5).to_u64()
     let whole = scaled / 10
     let frac = scaled % 10
@@ -176,6 +197,7 @@ priv fn format_1dec(v: f64) -> str {
 }
 
 priv fn format_2dec(v: f64) -> str {
+    if !is_finite_f64(v) || v >= 1e15 { return format_scientific(v) }
     let scaled = (v * 100.0 + 0.5).to_u64()
     let whole = scaled / 100
     let frac = scaled % 100
@@ -186,4 +208,50 @@ priv fn format_2dec(v: f64) -> str {
     } else {
         "${whole}.${frac}"
     }
+}
+
+priv fn format_4dec(v: f64) -> str {
+    if !is_finite_f64(v) || v >= 1e12 { return format_scientific(v) }
+    let scaled = (v * 10000.0 + 0.5).to_u64()
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    if frac == 0 { return "${whole}" }
+    let f = frac
+    let digits = 4u64
+    while f % 10 == 0 && digits > 0 {
+        f /= 10
+        digits -= 1
+    }
+    let zeros = if frac < 10 { "000" } else if frac < 100 { "00" } else if frac < 1000 { "0" } else { "" }
+    "${whole}.${zeros}${f}"
+}
+
+priv fn format_scientific(av: f64) -> str {
+    if av != av { return "NaN" }
+    if !is_finite_f64(av) { return "Inf" }
+    if av == 0.0 { return "0" }
+    let exp: i64 = 0
+    let m = av
+    let guard: u64 = 0
+    if m >= 10.0 {
+        while m >= 10.0 && guard < 320 {
+            m /= 10.0
+            exp += 1
+            guard += 1
+        }
+    } else if m < 1.0 {
+        while m < 1.0 && guard < 320 {
+            m *= 10.0
+            exp -= 1
+            guard += 1
+        }
+    }
+    let mant = if m >= 9.95 {
+        exp += 1
+        "1"
+    } else {
+        format_1dec(m)
+    }
+    let esign = if exp >= 0 { "+" } else { "" }
+    "${mant}e${esign}${exp}"
 }

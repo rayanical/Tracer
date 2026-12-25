@@ -37,12 +37,12 @@ priv fn str_to_bytes_s(s: str) -> Vec<u8> {
 }
 
 /// Smoked obsidian glass frame with silver-to-crimson TR glint and molten red-chrome BL pool.
-pub fn rim_obsidian_panel(light_x: f32, phase: f32, focus_boost: f32) -> ui.GlassRim {
+pub fn rim_obsidian_panel(light_x: f32, light_y: f32, phase: f32, focus_boost: f32) -> ui.GlassRim {
     ui.GlassRim {
         width: 1.0,
         glow_spread: 18.0,
         glow: clamp_boost_s(focus_boost),
-        prism: 0.0,
+        prism: clamp01_s(light_y),
         sheen: clamp01_s(light_x),
         corner: clamp01_s(phase),
         wash: MAT_OBSIDIAN_PANEL,
@@ -50,7 +50,7 @@ pub fn rim_obsidian_panel(light_x: f32, phase: f32, focus_boost: f32) -> ui.Glas
 }
 
 /// Ready-to-use `ui.Style` for the primary smoked obsidian chart/table stage.
-pub fn mat_obsidian_panel(is_dark: bool, light_x: f32, phase: f32, focus_boost: f32) -> ui.Style {
+pub fn mat_obsidian_panel(is_dark: bool, light_x: f32, light_y: f32, phase: f32, focus_boost: f32) -> ui.Style {
     let bg = if is_dark {
         ui.Color.srgb(9u8, 9u8, 11u8, 0.96)
     } else {
@@ -68,7 +68,7 @@ pub fn mat_obsidian_panel(is_dark: bool, light_x: f32, phase: f32, focus_boost: 
         radius: 16.0,
         corners: .Squircle,
         glass: .Surface,
-        glass_rim: .Some(rim_obsidian_panel(light_x, phase, focus_boost)),
+        glass_rim: .Some(rim_obsidian_panel(light_x, light_y, phase, focus_boost)),
         shadow_blur: if is_dark { 28.0 } else { 18.0 },
         shadow_dy: 12.0,
         shadow_alpha: if is_dark { 0.55 } else { 0.10 },
@@ -76,12 +76,12 @@ pub fn mat_obsidian_panel(is_dark: bool, light_x: f32, phase: f32, focus_boost: 
 }
 
 /// Recessed obsidian interior with molten polished red-chrome right/bottom-right edge reflection.
-pub fn rim_red_chrome_card(light_x: f32, phase: f32, intensity: f32) -> ui.GlassRim {
+pub fn rim_red_chrome_card(light_x: f32, light_y: f32, phase: f32, intensity: f32) -> ui.GlassRim {
     ui.GlassRim {
         width: 1.15,
         glow_spread: 14.0,
         glow: clamp_boost_s(intensity),
-        prism: 0.0,
+        prism: clamp01_s(light_y),
         sheen: clamp01_s(light_x),
         corner: clamp01_s(phase),
         wash: MAT_RED_CHROME_CARD,
@@ -89,12 +89,12 @@ pub fn rim_red_chrome_card(light_x: f32, phase: f32, intensity: f32) -> ui.Glass
 }
 
 /// Anodized black-chrome hardware surface with razor-sharp top-left silver-chrome micro-bevel.
-pub fn rim_black_chrome(light_x: f32, phase: f32, intensity: f32) -> ui.GlassRim {
+pub fn rim_black_chrome(light_x: f32, light_y: f32, phase: f32, intensity: f32) -> ui.GlassRim {
     ui.GlassRim {
         width: 1.0,
         glow_spread: 12.0,
         glow: clamp_boost_s(intensity),
-        prism: 0.0,
+        prism: clamp01_s(light_y),
         sheen: clamp01_s(light_x),
         corner: clamp01_s(phase),
         wash: MAT_BLACK_CHROME,
@@ -102,12 +102,12 @@ pub fn rim_black_chrome(light_x: f32, phase: f32, intensity: f32) -> ui.GlassRim
 }
 
 /// Deep dark ruby-tinted polished chrome pill with crimson-silver top-left bevel lip.
-pub fn rim_ruby_chrome_pill(light_x: f32, phase: f32, intensity: f32) -> ui.GlassRim {
+pub fn rim_ruby_chrome_pill(light_x: f32, light_y: f32, phase: f32, intensity: f32) -> ui.GlassRim {
     ui.GlassRim {
         width: 1.1,
         glow_spread: 12.0,
         glow: clamp_boost_s(intensity),
-        prism: 0.0,
+        prism: clamp01_s(light_y),
         sheen: clamp01_s(light_x),
         corner: clamp01_s(phase),
         wash: MAT_RUBY_CHROME_PILL,
@@ -618,8 +618,12 @@ fragment QuadFOut quad_fs(
             bool is_light = (base_lum > 0.35f);
             float boost = clamp(glow_str, 0.25f, 2.0f);
             float lx = clamp(top_sheen, 0.0f, 1.0f);
-            float drift = sin(fract(corner_boost) * 6.2831853f) * 0.07f;
+            float ly = ((q.flags & 16u) == 0u) ? clamp(float(q.border.w), 0.0f, 1.0f) : 0.30f;
+            float p = fract(corner_boost) * 6.2831853f;
+            float drift = sin(p) * 0.055f + sin(2.0f * p + 1.1f) * 0.02f;
+            float drift_y = sin(p + 1.5707963f) * 0.04f + sin(2.0f * p + 0.4f) * 0.015f;
             float focus_x = clamp(lx + drift, 0.08f, 0.92f);
+            float focus_y = clamp(ly + drift_y, 0.08f, 0.92f);
 
             float3 rim_rgb = float3(0.0f);
             float rim_a = 0.0f;
@@ -630,18 +634,20 @@ fragment QuadFOut quad_fs(
                 // Material 1: ObsidianChartPanel — smoked obsidian glass, razor-thin black-chrome
                 // bevel, sharp silver-to-crimson top-right glint, warm molten red-chrome BL pool.
                 float diag = clamp(1.0f - (uv.x * 0.40f + uv.y * 0.60f), 0.0f, 1.0f);
-                float tr_pool = pow(max(1.0f - length((uv - float2(0.90f, 0.06f)) * float2(1.55f, 1.95f)), 1e-6f), 2.8f);
-                float bl_pool = pow(max(1.0f - length((uv - float2(0.08f, 0.94f)) * float2(1.45f, 1.75f)), 1e-6f), 2.6f);
+                float2 tr_c = float2(mix(0.84f, 0.94f, focus_x), mix(0.04f, 0.14f, focus_y));
+                float2 bl_c = float2(mix(0.06f, 0.16f, 1.0f - focus_x), mix(0.86f, 0.96f, focus_y));
+                float tr_pool = pow(max(1.0f - length((uv - tr_c) * float2(1.55f, 1.95f)), 1e-6f), 2.8f);
+                float bl_pool = pow(max(1.0f - length((uv - bl_c) * float2(1.45f, 1.75f)), 1e-6f), 2.6f);
                 float edge_fall = exp(-inset / 22.0f);
                 float near_rim = exp(-inset / 3.8f);
 
-                float tr_top = exp(-pow(uv.x - mix(0.60f, 0.91f, focus_x), 2.0f) * 18.0f) * top_light;
-                float tr_side = exp(-pow(uv.y - 0.14f, 2.0f) * 16.0f) * clamp(n.x, 0.0f, 1.0f);
+                float tr_top = exp(-pow(uv.x - mix(0.58f, 0.92f, focus_x), 2.0f) * 18.0f) * top_light;
+                float tr_side = exp(-pow(uv.y - mix(0.08f, 0.34f, focus_y), 2.0f) * 16.0f) * clamp(n.x, 0.0f, 1.0f);
                 float tr_corner = pow(max(dot(n, normalize(float2(0.72f, -0.69f))), 1e-6f), 4.2f);
                 float tr_spec = clamp(tr_top * 0.92f + tr_side * 0.72f + tr_corner * 1.15f, 0.0f, 1.4f) * boost;
 
-                float bl_bot = exp(-pow(uv.x - 0.18f, 2.0f) * 9.5f) * bot_bounce;
-                float bl_side = exp(-pow(uv.y - 0.82f, 2.0f) * 11.0f) * clamp(-n.x, 0.0f, 1.0f);
+                float bl_bot = exp(-pow(uv.x - mix(0.10f, 0.32f, 1.0f - focus_x), 2.0f) * 9.5f) * bot_bounce;
+                float bl_side = exp(-pow(uv.y - mix(0.68f, 0.90f, focus_y), 2.0f) * 11.0f) * clamp(-n.x, 0.0f, 1.0f);
                 float bl_corner = pow(max(dot(n, normalize(float2(-0.72f, 0.69f))), 1e-6f), 3.2f);
                 float bl_spec = clamp(bl_bot * 0.92f + bl_side * 0.78f + bl_corner * 1.12f, 0.0f, 1.35f) * boost;
 
@@ -670,11 +676,12 @@ fragment QuadFOut quad_fs(
             } else if (wash >= 0.38f && wash <= 0.52f) {
                 // Material 2: RedChromeEdgeCard — recessed smoked obsidian interior, subtle crimson
                 // bounce ONLY near the right metallic edge, molten red-chrome right/BR bevel + hotspot.
-                float right_bounce = exp(-(1.0f - uv.x) * 6.5f) * (0.38f + 0.62f * smoothstep(0.08f, 0.88f, uv.y));
+                float bounce_reach = mix(7.2f, 5.4f, focus_x);
+                float right_bounce = exp(-(1.0f - uv.x) * bounce_reach) * (0.38f + 0.62f * smoothstep(0.08f, 0.88f, uv.y));
                 float br_glow = exp(-(1.0f - uv.y) * 9.0f) * smoothstep(0.42f, 0.98f, uv.x) * 0.42f;
-                float edge_w = smoothstep(0.18f, 0.96f, uv.x);
+                float edge_w = smoothstep(mix(0.28f, 0.14f, focus_x), 0.96f, uv.x);
                 float rim_arc = clamp(n.x * 0.84f + n.y * 0.54f, 0.0f, 1.0f);
-                float hotspot_y = clamp(mix(0.44f, 0.86f, focus_x), 0.22f, 0.92f);
+                float hotspot_y = clamp(mix(0.18f, 0.88f, focus_y), 0.14f, 0.92f);
                 float hotspot = exp(-pow(uv.y - hotspot_y, 2.0f) * 14.0f) * clamp(n.x, 0.0f, 1.0f);
                 float br_corner = pow(max(dot(n, normalize(float2(0.75f, 0.66f))), 1e-6f), 4.2f);
                 float molten = clamp((rim_arc * 0.72f + br_corner * 0.95f) * (0.40f + 0.60f * edge_w), 0.0f, 1.35f) * boost;
@@ -697,11 +704,12 @@ fragment QuadFOut quad_fs(
                 }
             } else if (wash >= 0.58f && wash <= 0.72f) {
                 // Material 3: BlackChromeSurface — anodized black-chrome hardware surface, silky
-                // vertical steel depth gradient, razor-sharp top-left silver-chrome micro-bevel glint.
-                float v_grad = mix(1.10f, 0.86f, uv.y);
-                float tl_pos = mix(0.18f, 0.68f, focus_x);
-                float top_glint = exp(-pow(uv.x - tl_pos, 2.0f) * 8.5f) * top_light;
-                float tl_spec = clamp(top_glint * 0.92f + diag_tl * 0.82f, 0.0f, 1.30f) * boost;
+                // vertical steel depth gradient, razor-sharp 2D-steered silver-chrome micro-bevel glint.
+                float v_grad = mix(mix(1.12f, 1.07f, focus_y), mix(0.88f, 0.83f, focus_y), uv.y);
+                float tl_pos = mix(0.18f, 0.72f, focus_x);
+                float top_glint = exp(-pow(uv.x - tl_pos, 2.0f) * 8.5f) * top_light * mix(1.06f, 0.84f, focus_y);
+                float side_glint = exp(-pow(uv.y - focus_y, 2.0f) * 10.0f) * clamp(-n.x, 0.0f, 1.0f) * (0.28f * (1.0f - focus_x));
+                float tl_spec = clamp(top_glint * 0.92f + diag_tl * 0.82f + side_glint, 0.0f, 1.30f) * boost;
 
                 if (!is_light) {
                     rgb = rgb * v_grad + float3(0.008f, 0.009f, 0.011f) * pow(max(1.0f - uv.y, 1e-6f), 2.2f);
@@ -717,10 +725,11 @@ fragment QuadFOut quad_fs(
                 }
             } else {
                 // Material 4: RubyChromeButton — deep dark ruby polished chrome, crimson-silver
-                // top-left bevel lip, sculpted metallic inner dome sheen, luminous hover boost.
-                float dome = exp(-uv.y * 2.1f) * (0.45f + 0.55f * exp(-pow(uv.x - mix(0.28f, 0.66f, focus_x), 2.0f) * 3.8f));
+                // top-left bevel lip, 2D-steered metallic inner dome sheen, luminous hover boost.
+                float dome_y = clamp(uv.y - mix(-0.08f, 0.18f, focus_y), 0.0f, 1.0f);
+                float dome = exp(-dome_y * 2.1f) * (0.45f + 0.55f * exp(-pow(uv.x - mix(0.24f, 0.72f, focus_x), 2.0f) * 3.8f));
                 float bot_ref = exp(-(1.0f - uv.y) * 5.2f) * bot_bounce;
-                float tl_lip = clamp(exp(-pow(uv.x - mix(0.20f, 0.56f, focus_x), 2.0f) * 6.5f) * top_light * 1.05f + diag_tl * 0.95f, 0.0f, 1.45f) * boost;
+                float tl_lip = clamp(exp(-pow(uv.x - mix(0.18f, 0.62f, focus_x), 2.0f) * 6.5f) * top_light * mix(1.12f, 0.88f, focus_y) + diag_tl * 0.95f, 0.0f, 1.45f) * boost;
 
                 float3 ruby_dark = float3(0.085f, 0.005f, 0.010f);
                 float3 ruby_core = mix(ruby_dark, max(base_rgb, float3(0.38f, 0.014f, 0.020f)), 0.72f);
@@ -1481,18 +1490,47 @@ fragment FrostedFOut fs_frosted(
         : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
     float k = cov * clip_cov * clamp(f.alpha, 0.0f, 1.0f);
     if (k <= 0.0005f) discard_fragment();
-    float edge = exp(-max(-d, 0.0f) / 5.0f);
+    float edge = exp(-max(-d, 0.0f) / 6.0f);
+    float2 vp = max(f.viewport_pt, float2(1.0f));
+    float2 k_n = min(float2(max(max_rad * 1.25f, 12.0f)), max(half_sz * 0.85f, float2(2.0f)));
+    float2 raw_n = exp(-max(half_sz - p, float2(0.0f)) / k_n) - exp(-max(half_sz + p, float2(0.0f)) / k_n);
+    float2 n = raw_n / sqrt(dot(raw_n, raw_n) + 0.015f);
     float2 across = p / max(half_sz, float2(1.0f));
     float2 bent = pt - across * (edge * 3.0f);
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float4 b = blurred.sample(s, bent / max(f.viewport_pt, float2(1.0f)));
+    float4 b = blurred.sample(s, bent / vp);
+    float disp_pt = edge * 1.2f;
+    float3 refr_rgb = b.rgb;
+    if (disp_pt > 0.04f) {
+        float2 offset_n = n * disp_pt;
+        float br = blurred.sample(s, (bent + offset_n) / vp).r;
+        float bb = blurred.sample(s, (bent - offset_n) / vp).b;
+        refr_rgb = float3(br, b.g, bb);
+    }
     // Linear sRGB / ITU-R BT.709 luminance weights (matches kCGColorSpaceSRGB render target).
-    float lum = dot(b.rgb, float3(0.2126390f, 0.7151687f, 0.0721923f));
-    float3 scattered = mix(b.rgb, float3(lum), 0.28f);
+    float lum = dot(refr_rgb, float3(0.2126390f, 0.7151687f, 0.0721923f));
+    float3 scattered = mix(refr_rgb, float3(lum), 0.24f);
+    float wash = float(q.shadow.z);
+    float fx = 0.74f;
+    float boost = 1.0f;
+    bool is_red_card = false;
+    if (wash >= 0.20f && wash <= 0.95f) {
+        float lx = clamp(float(q.shadow.x), 0.0f, 1.0f);
+        float ph = fract(float(q.shadow.y)) * 6.2831853f;
+        float drift = sin(ph) * 0.055f + sin(2.0f * ph + 1.1f) * 0.02f;
+        fx = clamp(lx + drift, 0.08f, 0.92f);
+        boost = clamp(float(q.border.z), 0.25f, 2.0f);
+        is_red_card = (wash >= 0.38f && wash <= 0.52f);
+    }
     float top_t = clamp(1.0f - (pt.y - f.rect.y) / max(f.rect.w, 1.0f), 0.0f, 1.0f);
-    float frost_lift = (0.008f + 0.012f * top_t * top_t) * b.a;
-    float spec = edge * edge * (0.25f + 0.75f * clamp(-across.y, 0.0f, 1.0f)) * 0.06f;
-    float3 frosted = scattered + float3(frost_lift + spec);
+    float frost_lift = (0.006f + 0.012f * top_t * top_t) * b.a;
+    float2 ldir = normalize(float2(fx * 2.0f - 1.0f, -0.78f));
+    float fresnel_ang = pow(max(dot(n, ldir), 0.0f), 3.0f);
+    float spec_amt = edge * edge * (0.20f + 0.80f * fresnel_ang) * (0.085f * boost);
+    float3 spec_tint = is_red_card
+        ? mix(float3(1.0f, 0.96f, 0.95f), float3(1.0f, 0.26f, 0.20f), clamp(n.x, 0.0f, 1.0f) * 0.45f)
+        : float3(0.95f, 0.97f, 1.0f);
+    float3 frosted = scattered + float3(frost_lift) + spec_tint * spec_amt;
     FrostedFOut out;
     out.color = float4(frosted * k, k);
     out.source = float4(0.0f, 0.0f, 0.0f, b.a);

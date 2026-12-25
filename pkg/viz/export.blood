@@ -10,11 +10,36 @@ priv fn svg_escape(s: str) -> str {
 }
 
 priv fn csv_escape(s: str) -> str {
-    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
-        "\"${s.replace("\"", "\"\"")}\""
+    let safe = neutralize_csv_formula(s)
+    if safe.contains(",") || safe.contains("\"") || safe.contains("\n") || safe.contains("\r") {
+        "\"${safe.replace("\"", "\"\"")}\""
+    } else {
+        safe
+    }
+}
+
+priv fn neutralize_csv_formula(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b0 = std.bytes.of_str(s)[0]
+    if b0 == 61u8 || b0 == 43u8 || b0 == 45u8 || b0 == 64u8 || b0 == 9u8 || b0 == 13u8 {
+        "'${s}"
     } else {
         s.clone()
     }
+}
+
+priv fn result_series_count(res: engine.AggregateResult) -> u64 {
+    if res.points.len() > 0 && res.points[0].values.len() > 0 {
+        res.points[0].values.len()
+    } else {
+        1u64
+    }
+}
+
+priv fn series_label_at(res: engine.AggregateResult, idx: u64) -> str {
+    if idx < res.series_labels.len() { return res.series_labels[idx].clone() }
+    if idx < res.y_axis_labels.len() { return res.y_axis_labels[idx].clone() }
+    "Series ${idx + 1}"
 }
 
 /// Render any Tracer `AggregateResult` to a crisp standalone Obsidian Optics SVG string.
@@ -24,6 +49,7 @@ pub fn render_chart_svg(res: engine.AggregateResult, width: u64, height: u64, is
     let h = if height < 240 { 400u64 } else { height }
     let pf = compute_plot_frame(res, w.to_f32(), h.to_f32())
     let ticks = compute_nice_ticks(pf.y_min, pf.y_max, 5)
+    let n_series = result_series_count(res)
 
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}\" height=\"${h}\" viewBox=\"0 0 ${w} ${h}\">\n")
@@ -32,6 +58,56 @@ pub fn render_chart_svg(res: engine.AggregateResult, width: u64, height: u64, is
     out.push_str("  <rect x=\"0\" y=\"0\" width=\"${w}\" height=\"2\" fill=\"${pal.accent.hex()}\"/>\n")
     // Title
     out.push_str("  <text x=\"20\" y=\"21\" fill=\"${pal.text_primary.hex()}\" font-family=\"SF Pro Display, Inter, sans-serif\" font-size=\"13\" font-weight=\"600\">${svg_escape(res.title)}</text>\n")
+
+    if res.chart_type == .Pie {
+        let g = compute_pie_geometry(pf)
+        let slices = compute_pie_slices(res)
+        let total = 0.0
+        for p in res.points {
+            if !p.is_missing && p.values.len() > 0 && p.values[0] > 0.0 && is_finite_f64(p.values[0]) {
+                total += p.values[0]
+            }
+        }
+        for i in 0..slices.len() {
+            let sl = slices[i]
+            let col = series_color(i, is_dark)
+            let sweep = (sl.end_rad - sl.start_rad).to_f64()
+            if sweep <= 0.0001 { continue }
+            if sweep >= 6.282 {
+                out.push_str("  <circle cx=\"${g.cx}\" cy=\"${g.cy}\" r=\"${g.ring_r}\" fill=\"none\" stroke=\"${col.hex()}\" stroke-width=\"${g.ring_w}\"/>\n")
+            } else {
+                let a0 = sl.start_rad.to_f64()
+                let a1 = sl.end_rad.to_f64()
+                let ox0 = g.cx + (cos_f64(a0) * g.outer_r.to_f64()).to_f32()
+                let oy0 = g.cy + (sin_f64(a0) * g.outer_r.to_f64()).to_f32()
+                let ox1 = g.cx + (cos_f64(a1) * g.outer_r.to_f64()).to_f32()
+                let oy1 = g.cy + (sin_f64(a1) * g.outer_r.to_f64()).to_f32()
+                let ix1 = g.cx + (cos_f64(a1) * g.inner_r.to_f64()).to_f32()
+                let iy1 = g.cy + (sin_f64(a1) * g.inner_r.to_f64()).to_f32()
+                let ix0 = g.cx + (cos_f64(a0) * g.inner_r.to_f64()).to_f32()
+                let iy0 = g.cy + (sin_f64(a0) * g.inner_r.to_f64()).to_f32()
+                let large = if sweep > 3.141592653589793 { 1u64 } else { 0u64 }
+                out.push_str("  <path d=\"M ${ox0} ${oy0} A ${g.outer_r} ${g.outer_r} 0 ${large} 1 ${ox1} ${oy1} L ${ix1} ${iy1} A ${g.inner_r} ${g.inner_r} 0 ${large} 0 ${ix0} ${iy0} Z\" fill=\"${col.hex()}\"/>\n")
+            }
+        }
+        out.push_str("  <text x=\"${g.cx}\" y=\"${g.cy + 4.0}\" text-anchor=\"middle\" fill=\"${pal.text_primary.hex()}\" font-family=\"SF Pro Display, sans-serif\" font-size=\"16\" font-weight=\"500\">${svg_escape(format_compact(total, .Number))}</text>\n")
+        out.push_str("  <text x=\"${g.cx}\" y=\"${g.cy + 18.0}\" text-anchor=\"middle\" fill=\"${pal.text_muted.hex()}\" font-family=\"SF Pro Text, sans-serif\" font-size=\"10\">total</text>\n")
+
+        let max_l = if slices.len() > 8u64 { 8u64 } else { slices.len() }
+        let lx = pf.x + pf.w * 0.58
+        let start_y = g.cy - (max_l.to_f32() * 20.0) * 0.5
+        for i in 0..max_l {
+            let sl = slices[i]
+            let col = series_color(i, is_dark)
+            let ly = start_y + i.to_f32() * 20.0
+            let raw_lbl = if sl.point_idx < res.points.len() { res.points[sl.point_idx].label } else { "" }
+            let pct_s = format_compact(sl.fraction, .Percentage)
+            out.push_str("  <rect x=\"${lx}\" y=\"${ly}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"${col.hex()}\"/>\n")
+            out.push_str("  <text x=\"${lx + 16.0}\" y=\"${ly + 9.0}\" fill=\"${pal.text_primary.hex()}\" font-family=\"SF Pro Text, sans-serif\" font-size=\"11\">${svg_escape(raw_lbl)} (${svg_escape(pct_s)})</text>\n")
+        }
+        out.push_str("</svg>\n")
+        return out.to_str() ?? ""
+    }
 
     // Nice horizontal gridlines + Y ticks
     for val in ticks {
@@ -43,29 +119,66 @@ pub fn render_chart_svg(res: engine.AggregateResult, width: u64, height: u64, is
 
     // Series geometry
     match res.chart_type {
+        .Scatter => {
+            let (pts, sb) = compute_scatter_points(res, pf)
+            let x_span = sb.x_max - sb.x_min
+            for xv in sb.x_ticks {
+                let norm = if is_finite_f64(x_span) && x_span > 0.0 { (xv - sb.x_min) / x_span } else { 0.0 }
+                let gx = pf.x + norm.to_f32() * pf.w
+                out.push_str("  <line x1=\"${gx}\" y1=\"${pf.y}\" x2=\"${gx}\" y2=\"${pf.y + pf.h}\" stroke=\"${pal.border.hex()}\" stroke-dasharray=\"2,3\" opacity=\"0.5\"/>\n")
+                let xlbl = format_compact(xv, .Number)
+                out.push_str("  <text x=\"${gx}\" y=\"${pf.y + pf.h + 18.0}\" text-anchor=\"middle\" fill=\"${pal.text_muted.hex()}\" font-family=\"SF Mono, monospace\" font-size=\"10\">${svg_escape(xlbl)}</text>\n")
+            }
+            for p in pts {
+                let col = series_color(p.series_idx, is_dark)
+                out.push_str("  <circle cx=\"${p.cx}\" cy=\"${p.cy}\" r=\"4\" fill=\"${col.hex()}\" opacity=\"0.85\"/>\n")
+            }
+        }
         .Line | .Area => {
             let pts = compute_line_points(res, pf)
-            if pts.len() > 0 {
-                let col = series_color(0, is_dark)
+            let base_y = value_to_y(pf, 0.0)
+            for s in 0..n_series {
+                let col = series_color(s, is_dark)
                 let path = std.bytes.Bytes.new()
+                let seg_first_x: f32 = 0.0
+                let seg_last_x: f32 = 0.0
+                let seg_len: u64 = 0
                 for i in 0..pts.len() {
-                    if pts[i].series_idx != 0 { continue }
-                    if path.is_empty() {
-                        path.push_str("M ${pts[i].cx} ${pts[i].cy}")
-                    } else {
-                        path.push_str(" L ${pts[i].cx} ${pts[i].cy}")
+                    let pt = pts[i]
+                    if pt.series_idx != s { continue }
+                    let missing = pt.point_idx < res.points.len() && res.points[pt.point_idx].is_missing
+                    if missing || !is_finite_f64(pt.value) {
+                        if seg_len > 0 {
+                            let pstr = path.to_str() ?? ""
+                            if res.chart_type == .Area && seg_len >= 2 {
+                                out.push_str("  <path d=\"${pstr} L ${seg_last_x} ${base_y} L ${seg_first_x} ${base_y} Z\" fill=\"${col.hex()}\" opacity=\"0.18\"/>\n")
+                            }
+                            out.push_str("  <path d=\"${pstr}\" fill=\"none\" stroke=\"${col.hex()}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n")
+                            path = std.bytes.Bytes.new()
+                            seg_len = 0
+                        }
+                        continue
                     }
+                    if seg_len == 0 {
+                        path.push_str("M ${pt.cx} ${pt.cy}")
+                        seg_first_x = pt.cx
+                    } else {
+                        path.push_str(" L ${pt.cx} ${pt.cy}")
+                    }
+                    seg_last_x = pt.cx
+                    seg_len += 1
                 }
-                let pstr = path.to_str() ?? ""
-                if res.chart_type == .Area && pts.len() >= 2 {
-                    let base_y = pf.y + pf.h
-                    let first_x = pts[0].cx
-                    let last_x = pts[pts.len() - 1].cx
-                    out.push_str("  <path d=\"${pstr} L ${last_x} ${base_y} L ${first_x} ${base_y} Z\" fill=\"${col.hex()}\" opacity=\"0.18\"/>\n")
+                if seg_len > 0 {
+                    let pstr = path.to_str() ?? ""
+                    if res.chart_type == .Area && seg_len >= 2 {
+                        out.push_str("  <path d=\"${pstr} L ${seg_last_x} ${base_y} L ${seg_first_x} ${base_y} Z\" fill=\"${col.hex()}\" opacity=\"0.18\"/>\n")
+                    }
+                    out.push_str("  <path d=\"${pstr}\" fill=\"none\" stroke=\"${col.hex()}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n")
                 }
-                out.push_str("  <path d=\"${pstr}\" fill=\"none\" stroke=\"${col.hex()}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n")
                 for p in pts {
-                    if p.series_idx != 0 { continue }
+                    if p.series_idx != s { continue }
+                    if p.point_idx < res.points.len() && res.points[p.point_idx].is_missing { continue }
+                    if !is_finite_f64(p.value) { continue }
                     out.push_str("  <circle cx=\"${p.cx}\" cy=\"${p.cy}\" r=\"3\" fill=\"${col.hex()}\"/>\n")
                 }
             }
@@ -73,23 +186,41 @@ pub fn render_chart_svg(res: engine.AggregateResult, width: u64, height: u64, is
         _ => {
             let bars = compute_bars(res, pf)
             for b in bars {
+                if b.point_idx < res.points.len() && res.points[b.point_idx].is_missing { continue }
                 let col = series_color(b.series_idx, is_dark)
                 out.push_str("  <rect x=\"${b.x}\" y=\"${b.y}\" width=\"${b.w}\" height=\"${b.h}\" rx=\"4\" fill=\"${col.hex()}\"/>\n")
             }
         }
     }
 
-    // X-axis labels (decimated cleanly if dense)
-    let n = res.points.len()
-    if n > 0 {
-        let step: u64 = if n > 10 { (n / 8) + 1 } else { 1 }
-        let slot_w = pf.w / n.to_f32()
-        for i in 0..n {
-            if i % step != 0 { continue }
-            let cx = pf.x + i.to_f32() * slot_w + slot_w * 0.5
-            let raw_lbl = res.points[i].label
-            let short_lbl = if raw_lbl.len() > 14 { "${raw_lbl[0..raw_lbl.floor_char_boundary(12)]}.." } else { raw_lbl }
-            out.push_str("  <text x=\"${cx}\" y=\"${pf.y + pf.h + 18.0}\" text-anchor=\"middle\" fill=\"${pal.text_muted.hex()}\" font-family=\"SF Pro Text, sans-serif\" font-size=\"10\">${svg_escape(short_lbl)}</text>\n")
+    // Multi-series legend when >1 series
+    if n_series > 1u64 {
+        let leg_x = pf.x + pf.w - (n_series.to_f32() * 92.0)
+        let eff_lx = if leg_x < pf.x { pf.x } else { leg_x }
+        let max_s = if n_series > 6u64 { 6u64 } else { n_series }
+        for s in 0..max_s {
+            let col = series_color(s, is_dark)
+            let sx = eff_lx + s.to_f32() * 92.0
+            let slbl = series_label_at(res, s)
+            let short_s = if slbl.len() > 11 { "${slbl[0..slbl.floor_char_boundary(9)]}.." } else { slbl }
+            out.push_str("  <rect x=\"${sx}\" y=\"11\" width=\"8\" height=\"8\" rx=\"2\" fill=\"${col.hex()}\"/>\n")
+            out.push_str("  <text x=\"${sx + 12.0}\" y=\"19\" fill=\"${pal.text_muted.hex()}\" font-family=\"SF Pro Text, sans-serif\" font-size=\"10\">${svg_escape(short_s)}</text>\n")
+        }
+    }
+
+    // X-axis labels (decimated cleanly if dense; skipped for numeric scatter)
+    if res.chart_type != .Scatter {
+        let n = res.points.len()
+        if n > 0 {
+            let step: u64 = if n > 10 { (n / 8) + 1 } else { 1 }
+            let slot_w = pf.w / n.to_f32()
+            for i in 0..n {
+                if i % step != 0 { continue }
+                let cx = pf.x + i.to_f32() * slot_w + slot_w * 0.5
+                let raw_lbl = res.points[i].label
+                let short_lbl = if raw_lbl.len() > 14 { "${raw_lbl[0..raw_lbl.floor_char_boundary(12)]}.." } else { raw_lbl }
+                out.push_str("  <text x=\"${cx}\" y=\"${pf.y + pf.h + 18.0}\" text-anchor=\"middle\" fill=\"${pal.text_muted.hex()}\" font-family=\"SF Pro Text, sans-serif\" font-size=\"10\">${svg_escape(short_lbl)}</text>\n")
+            }
         }
     }
 
@@ -104,6 +235,7 @@ pub fn render_chart_png(res: engine.AggregateResult, width: u64, height: u64, is
     let pal = if is_dark { Palette.dark() } else { Palette.light() }
     let pf = compute_plot_frame(res, w.to_f32(), h.to_f32())
     let ticks = compute_nice_ticks(pf.y_min, pf.y_max, 5)
+    let n_series = result_series_count(res)
 
     let pixels = Vec.with_capacity<u8>(w * h * 4)
     for _ in 0..(w * h) {
@@ -120,38 +252,113 @@ pub fn render_chart_png(res: engine.AggregateResult, width: u64, height: u64, is
     fill_rect_rgba(mut pixels, w, h, 0, 0, 1, h, pal.border)
     fill_rect_rgba(mut pixels, w, h, w - 1, 0, 1, h, pal.border)
 
-    // Nice horizontal gridlines
-    for val in ticks {
-        let gy = value_to_y(pf, val).to_u64()
-        fill_rect_rgba(mut pixels, w, h, pf.x.to_u64(), gy, pf.w.to_u64(), 1, pal.border)
-    }
+    if res.chart_type == .Pie {
+        let g = compute_pie_geometry(pf)
+        let slices = compute_pie_slices(res)
+        let min_x_f = g.cx - g.outer_r - 1.0
+        let max_x_f = g.cx + g.outer_r + 1.0
+        let min_y_f = g.cy - g.outer_r - 1.0
+        let max_y_f = g.cy + g.outer_r + 1.0
+        let x0: u64 = if min_x_f > 0.0 { min_x_f.to_u64() } else { 0u64 }
+        let x1: u64 = if max_x_f.to_u64() + 1 < w { max_x_f.to_u64() + 1 } else { w }
+        let y0: u64 = if min_y_f > 0.0 { min_y_f.to_u64() } else { 0u64 }
+        let y1: u64 = if max_y_f.to_u64() + 1 < h { max_y_f.to_u64() + 1 } else { h }
+        let inner2 = (g.inner_r * g.inner_r).to_f64()
+        let outer2 = (g.outer_r * g.outer_r).to_f64()
+        let half_pi = 1.5707963267948966
+        let tau = 6.283185307179586
 
-    // Bars or line segments
-    match res.chart_type {
-        .Line | .Area => {
-            let pts = compute_line_points(res, pf)
-            let col = series_color(0, is_dark)
-            let prev_x: i64 = -1
-            let prev_y: i64 = -1
-            for p in pts {
-                if p.series_idx != 0 { continue }
-                let cx = p.cx.to_i64()
-                let cy = p.cy.to_i64()
-                if prev_x >= 0 {
-                    draw_line_rgba(mut pixels, w, h, prev_x, prev_y, cx, cy, col)
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let dx = (px.to_f32() - g.cx).to_f64()
+                let dy = (py.to_f32() - g.cy).to_f64()
+                let r2 = dx * dx + dy * dy
+                if r2 < inner2 || r2 > outer2 { continue }
+                let ang = atan2_f64(dy, dx)
+                while ang < -half_pi { ang += tau }
+                while ang >= -half_pi + tau { ang -= tau }
+                for i in 0..slices.len() {
+                    let sl = slices[i]
+                    if ang >= sl.start_rad.to_f64() && ang <= sl.end_rad.to_f64() {
+                        let col = series_color(i, is_dark)
+                        let idx = (py * w + px) * 4
+                        if idx + 3 < pixels.len() {
+                            pixels[idx] = col.r
+                            pixels[idx + 1] = col.g
+                            pixels[idx + 2] = col.b
+                            pixels[idx + 3] = col.a
+                        }
+                        break
+                    }
                 }
-                if cx >= 2 && cy >= 2 {
-                    fill_rect_rgba(mut pixels, w, h, (cx - 2).to_u64(), (cy - 2).to_u64(), 5, 5, col)
-                }
-                prev_x = cx
-                prev_y = cy
             }
         }
-        _ => {
-            let bars = compute_bars(res, pf)
-            for b in bars {
-                let col = series_color(b.series_idx, is_dark)
-                fill_rect_rgba(mut pixels, w, h, b.x.to_u64(), b.y.to_u64(), b.w.to_u64(), b.h.to_u64(), col)
+        // Color legend swatches on the right
+        let max_l = if slices.len() > 8u64 { 8u64 } else { slices.len() }
+        let lx = (pf.x + pf.w * 0.58).to_u64()
+        let start_y_f = g.cy - (max_l.to_f32() * 20.0) * 0.5
+        let sy0 = if start_y_f > 0.0 { start_y_f.to_u64() } else { 0u64 }
+        for i in 0..max_l {
+            let col = series_color(i, is_dark)
+            fill_rect_rgba(mut pixels, w, h, lx, sy0 + i * 20, 10, 10, col)
+        }
+    } else {
+        // Nice horizontal gridlines
+        for val in ticks {
+            let gy = value_to_y(pf, val).to_u64()
+            fill_rect_rgba(mut pixels, w, h, pf.x.to_u64(), gy, pf.w.to_u64(), 1, pal.border)
+        }
+
+        match res.chart_type {
+            .Scatter => {
+                let (pts, sb) = compute_scatter_points(res, pf)
+                let x_span = sb.x_max - sb.x_min
+                for xv in sb.x_ticks {
+                    let norm = if is_finite_f64(x_span) && x_span > 0.0 { (xv - sb.x_min) / x_span } else { 0.0 }
+                    let gx = (pf.x + norm.to_f32() * pf.w).to_u64()
+                    fill_rect_rgba(mut pixels, w, h, gx, pf.y.to_u64(), 1, pf.h.to_u64(), pal.border)
+                }
+                for p in pts {
+                    let col = series_color(p.series_idx, is_dark)
+                    fill_circle_rgba(mut pixels, w, h, p.cx.to_i64(), p.cy.to_i64(), 4, col)
+                }
+            }
+            .Line | .Area => {
+                let pts = compute_line_points(res, pf)
+                let base_y = value_to_y(pf, 0.0).to_i64()
+                for s in 0..n_series {
+                    let col = series_color(s, is_dark)
+                    let prev_x: i64 = -1
+                    let prev_y: i64 = -1
+                    for p in pts {
+                        if p.series_idx != s { continue }
+                        let missing = p.point_idx < res.points.len() && res.points[p.point_idx].is_missing
+                        if missing || !is_finite_f64(p.value) {
+                            prev_x = -1
+                            prev_y = -1
+                            continue
+                        }
+                        let cx = p.cx.to_i64()
+                        let cy = p.cy.to_i64()
+                        if prev_x >= 0 {
+                            if res.chart_type == .Area {
+                                fill_area_span_rgba(mut pixels, w, h, prev_x, prev_y, cx, cy, base_y, col)
+                            }
+                            draw_line_rgba(mut pixels, w, h, prev_x, prev_y, cx, cy, col)
+                        }
+                        fill_circle_rgba(mut pixels, w, h, cx, cy, 3, col)
+                        prev_x = cx
+                        prev_y = cy
+                    }
+                }
+            }
+            _ => {
+                let bars = compute_bars(res, pf)
+                for b in bars {
+                    if b.point_idx < res.points.len() && res.points[b.point_idx].is_missing { continue }
+                    let col = series_color(b.series_idx, is_dark)
+                    fill_rect_rgba(mut pixels, w, h, b.x.to_u64(), b.y.to_u64(), b.w.to_u64(), b.h.to_u64(), col)
+                }
             }
         }
     }
@@ -162,7 +369,7 @@ pub fn render_chart_png(res: engine.AggregateResult, width: u64, height: u64, is
     }
 }
 
-/// Export an `AggregateResult` as a clean RFC-4180 CSV string.
+/// Export an `AggregateResult` as a clean RFC-4180 CSV string with formula-injection neutralization.
 pub fn export_result_csv(res: engine.AggregateResult) -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
     let x_hdr = if res.x_axis_label.is_empty() {
@@ -171,13 +378,18 @@ pub fn export_result_csv(res: engine.AggregateResult) -> str {
         res.x_axis_label
     }
     out.push_str(csv_escape(x_hdr))
-    if res.y_axis_labels.is_empty() {
-        out.push_str(",value")
-    } else {
+    if !res.series_labels.is_empty() {
+        for lbl in res.series_labels {
+            out.push_byte(44u8)
+            out.push_str(csv_escape(lbl))
+        }
+    } else if !res.y_axis_labels.is_empty() {
         for lbl in res.y_axis_labels {
             out.push_byte(44u8)
             out.push_str(csv_escape(lbl))
         }
+    } else {
+        out.push_str(",value")
     }
     out.push_byte(10u8)
 
@@ -204,6 +416,55 @@ priv fn fill_rect_rgba(mut px: Vec<u8>, img_w: u64, img_h: u64, x0: u64, y0: u64
                 px[idx + 2] = col.b
                 px[idx + 3] = col.a
             }
+        }
+    }
+}
+
+priv fn fill_circle_rgba(mut px: Vec<u8>, img_w: u64, img_h: u64, cx: i64, cy: i64, r: i64, col: Rgba) {
+    let r2 = r * r
+    for dy in -r..=r {
+        let y = cy + dy
+        if y < 0 || y.to_u64() >= img_h { continue }
+        for dx in -r..=r {
+            if dx * dx + dy * dy > r2 { continue }
+            let x = cx + dx
+            if x < 0 || x.to_u64() >= img_w { continue }
+            let idx = (y.to_u64() * img_w + x.to_u64()) * 4
+            if idx + 3 < px.len() {
+                px[idx] = col.r
+                px[idx + 1] = col.g
+                px[idx + 2] = col.b
+                px[idx + 3] = col.a
+            }
+        }
+    }
+}
+
+priv fn blend_pixel_rgba(mut px: Vec<u8>, img_w: u64, x: u64, y: u64, col: Rgba, alpha: f64) {
+    let idx = (y * img_w + x) * 4
+    if idx + 3 < px.len() {
+        let inv = 1.0 - alpha
+        px[idx] = (px[idx].to_f64() * inv + col.r.to_f64() * alpha).to_u8()
+        px[idx + 1] = (px[idx + 1].to_f64() * inv + col.g.to_f64() * alpha).to_u8()
+        px[idx + 2] = (px[idx + 2].to_f64() * inv + col.b.to_f64() * alpha).to_u8()
+        px[idx + 3] = 255u8
+    }
+}
+
+priv fn fill_area_span_rgba(mut px: Vec<u8>, img_w: u64, img_h: u64, x0: i64, y0: i64, x1: i64, y1: i64, base_y: i64, col: Rgba) {
+    let dx = x1 - x0
+    if dx <= 0 { return }
+    let by = if base_y < 0 { 0i64 } else if base_y.to_u64() >= img_h { img_h.to_i64() - 1 } else { base_y }
+    for x in x0..=x1 {
+        if x < 0 || x.to_u64() >= img_w { continue }
+        let t = (x - x0).to_f64() / dx.to_f64()
+        let y_line = (y0.to_f64() + (y1 - y0).to_f64() * t).to_i64()
+        let lo = if y_line < by { y_line } else { by }
+        let hi = if y_line > by { y_line } else { by }
+        let clo = if lo < 0 { 0u64 } else { lo.to_u64() }
+        let chi = if hi < 0 { 0u64 } else if hi.to_u64() >= img_h { img_h - 1 } else { hi.to_u64() }
+        for y in clo..=chi {
+            blend_pixel_rgba(mut px, img_w, x.to_u64(), y, col, 0.18)
         }
     }
 }

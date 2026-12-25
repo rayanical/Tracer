@@ -251,11 +251,170 @@ test "Async background worker channels drop stale generation results cleanly" {
         apply_worker_event(mut s, .QueryOk {
             gen: 5u64,
             chart: engine.AggregateResult { dataset_id: s.tabs[0].meta.id.clone(), title: "STALE" },
+            kpis: [],
             insights: .None,
         })
         assert s.query_busy
         let after_title = match s.tabs[0].current_chart { .Some(c) => c.title.clone(), .None => "" }
         assert after_title == current_chart_title
+    }
+}
+
+test "Wave B regressions: background close, stale dataset_id rejection, reactive KPIs, key validation, sort_desc, drilldown flags" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        duckdb.Native,
+        MockDecisionsHttp,
+        ui.desktop.Host.Memory,
+        ui.desktop.CredentialHost.Memory,
+        ui.WindowHost,
+    } {
+        let ws = engine.Workspace.open("", "", 2)?
+        defer ws.close()
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+
+        // 1. Open 3 tabs; verify closing background tab after & before active preserves active dataset
+        handle_msg(mut s, .OpenSampleGapminder, mut cmds)
+        flush_db_sync(mut ws, mut s)
+        handle_msg(mut s, .OpenSampleGapminder, mut cmds)
+        flush_db_sync(mut ws, mut s)
+        handle_msg(mut s, .OpenSampleGapminder, mut cmds)
+        flush_db_sync(mut ws, mut s)
+        assert s.tabs.len() == 3
+        let keep_id = s.tabs[1].meta.id.clone()
+        handle_msg(mut s, .SelectDataset(1u64), mut cmds)
+        assert s.active_idx == .Some(1u64)
+
+        // Close tab 2 (after active 1) -> active_idx stays 1
+        handle_msg(mut s, .CloseDataset(2u64), mut cmds)
+        flush_db_sync(mut ws, mut s)
+        assert s.active_idx == .Some(1u64)
+        assert s.tabs[1].meta.id == keep_id
+
+        // Close tab 0 (before active 1) -> active_idx shifts to 0, still viewing keep_id
+        handle_msg(mut s, .CloseDataset(0u64), mut cmds)
+        flush_db_sync(mut ws, mut s)
+        assert s.active_idx == .Some(0u64)
+        assert s.tabs[0].meta.id == keep_id
+
+        // 2. Reactive KPIs update on filter / measure change
+        assert !s.tabs[0].active_kpis.is_empty()
+        let kpi_before = s.tabs[0].active_kpis[0].formatted.clone()
+        handle_msg(mut s, .SetXAxis("continent"), mut cmds)
+        flush_db_sync(mut ws, mut s)
+        handle_msg(mut s, .SetYAxis("pop"), mut cmds)
+        flush_db_sync(mut ws, mut s)
+        handle_msg(mut s, .SetAggregation(.Sum), mut cmds)
+        flush_db_sync(mut ws, mut s)
+        handle_msg(mut s, .FilterToPoint { col: "continent", value: "Europe" }, mut cmds)
+        flush_db_sync(mut ws, mut s)
+        assert !s.tabs[0].active_kpis.is_empty()
+        assert s.tabs[0].active_kpis[0].formatted != kpi_before
+
+        // 3. Stale dataset_id rejection in TableWindowOk, DrilldownOk, and apply_planned_answer
+        s.table_gen = 1u64
+        s.table_busy = true
+        let orig_total = s.table_cache.total_rows
+        apply_worker_event(mut s, .TableWindowOk {
+            gen: 2u64,
+            dataset_id: "wrong_ds",
+            page: engine.RowPage { total_rows: 99999u64 },
+        })
+        assert s.table_cache.total_rows == orig_total
+
+        s.drill_gen = 1u64
+        s.drilldown_open = false
+        s.drilldown_title = "ORIG"
+        apply_worker_event(mut s, .DrilldownOk {
+            gen: 2u64,
+            dataset_id: "wrong_ds",
+            title: "STALE_DD",
+            page: engine.RowPage { total_rows: 42u64 },
+        })
+        assert !s.drilldown_open
+        assert s.drilldown_title == "ORIG"
+
+        let orig_x = s.tabs[0].current_query.x_axis_key.clone()
+        apply_planned_answer(mut s, ai.PlannedAnswer {
+            intent: .UpdateView,
+            command: .SetQuery(engine.AggregateQuery { dataset_id: "wrong_ds", x_axis_key: "country" }),
+            caption: "STALE_AI",
+            backend: "local",
+        })
+        assert s.tabs[0].current_query.x_axis_key == orig_x
+
+        // 4. sort_desc honored in .SetSort and ascending when manual .SetSortBy(.Label)
+        apply_planned_answer(mut s, ai.PlannedAnswer {
+            intent: .UpdateView,
+            command: .SetSort { by: .Value, desc: false },
+            caption: "bottom ascending",
+            backend: "local",
+        })
+        assert s.tabs[0].current_query.sort_by == .Value
+        assert !s.tabs[0].current_query.sort_desc
+        handle_msg(mut s, .SetSortBy(.Label), mut cmds)
+        assert s.tabs[0].current_query.sort_by == .Label
+        assert !s.tabs[0].current_query.sort_desc
+        flush_db_sync(mut ws, mut s)
+
+        // 5. API key control-char rejection on save & trim on hydrate
+        s.settings_key_text = "AIza-bad\nkey"
+        handle_msg(mut s, .SaveSettingsKey, mut cmds)
+        assert !s.gemini_key_saved
+        assert s.toast_is_error
+
+        let _ = try ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, KEYCHAIN_GEMINI_ACCOUNT, std.bytes.of_str("  AIza-trimmed  "))
+        hydrate_keychain(mut s)
+        assert s.gemini_key_saved
+        assert s.ai_config.gemini_api_key == "AIza-trimmed"
+
+        // 6. Recent turns populated on AI submission & Drilldown preserves is_missing/is_others
+        s.ai_config.enabled = false
+        s.prompt_text = "show bar chart"
+        handle_msg(mut s, .SubmitPrompt, mut cmds)
+        flush_db_sync(mut ws, mut s)
+        assert !s.tabs[0].recent_turns.is_empty()
+
+        handle_msg(mut s, .InspectPointRows { col: "continent", value: "(Missing)" }, mut cmds)
+        assert s.pending_db.len() >= 1u64
+        if s.pending_db[s.pending_db.len() - 1u64] is .Drilldown { is_missing, .. } {
+            assert is_missing
+        } else {
+            assert false
+        }
+        flush_db_sync(mut ws, mut s)
+
+        // 7. sidebar_w spring & hover_tip snap-on-first-reveal + glide-on-switch
+        assert s.sidebar_open
+        handle_msg(mut s, .ToggleSidebar, mut cmds)
+        assert !s.sidebar_open
+        assert (s.sidebar_w.target - 0.0).abs() < 0.001
+        let _ = s.sidebar_w.step(0.016)
+        assert s.sidebar_w.value < 220.0 && s.sidebar_w.value > 0.0
+
+        s.hover_point = .None
+        handle_msg(mut s, .ChartHover { idx: .Some(0u64), anchor_x: 150.0, anchor_y: 120.0 }, mut cmds)
+        assert (s.tip_x.value - 150.0).abs() < 0.001
+        assert (s.tip_y.value - 120.0).abs() < 0.001
+        assert (s.hover_t.target - 1.0).abs() < 0.001
+        handle_msg(mut s, .ChartHover { idx: .Some(1u64), anchor_x: 320.0, anchor_y: 90.0 }, mut cmds)
+        assert (s.tip_x.target - 320.0).abs() < 0.001
+        assert (s.tip_x.value - 150.0).abs() < 0.001
+        let _ = s.tip_x.step(0.016)
+        assert s.tip_x.value > 150.0 && s.tip_x.value < 320.0
+
+        // 8. ChartMorph baseline_grow on incompatible Bar <-> Line switch
+        let bar_ch = engine.AggregateResult { dataset_id: "d", chart_type: .Bar, points: [engine.ChartPoint { label: "A", values: [10.0] }] }
+        let line_ch = engine.AggregateResult { dataset_id: "d", chart_type: .Line, points: [engine.ChartPoint { label: "A", values: [20.0] }] }
+        let cm = ChartMorph.new()
+        assert !cm.is_sampling()
+        cm.begin(.Some(bar_ch), line_ch.clone(), false)
+        assert cm.active && cm.baseline_grow && cm.is_sampling()
+        let _ = cm.step(0.016)
+        let mid_l = cm.sample(line_ch.clone())
+        assert mid_l.points[0].values[0] > 0.0 && mid_l.points[0].values[0] < 20.0
     }
 }
 
@@ -299,6 +458,9 @@ test "All Obsidian Optics views render cleanly headless in dark & light themes w
                 s.hover_point = .Some(0u64)
                 s.hover_anchor_x = 180.0
                 s.hover_anchor_y = 140.0
+                s.hover_t.snap(1.0)
+                s.tip_x.snap(180.0)
+                s.tip_y.snap(140.0)
                 let _ = scene.step_with(s, mut w, ui.OutlineText {}, draw_app)
             }
             s.active_popover = .ChartType

@@ -10,8 +10,16 @@ test "install_drop_hook creates non-blocking pipe, empty poll returns None, drag
         let fd2 = install_drop_hook()
         assert fd2 == fd
         shutdown_drop_hook()
+        // Double shutdown and post-shutdown poll stay safe
+        shutdown_drop_hook()
         assert !is_dragging_over()
         assert !prefers_reduce_motion()
         assert poll_dropped_path() is .None
+
+        // Re-install after shutdown creates a fresh valid pipe fd cleanly
+        let fd3 = install_drop_hook()
+        assert fd3 >= 0
+        assert poll_dropped_path() is .None
+        shutdown_drop_hook()
     }
 }

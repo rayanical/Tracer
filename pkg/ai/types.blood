@@ -17,6 +17,7 @@ pub enum ModelTier {
 pub enum IntentKind {
     UpdateView
     FilterData
+    ClearFilters
     CompareGroups
     ShowTable
     ShowChart
@@ -143,8 +144,64 @@ pub fn to_lower_ascii(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
+pub fn filter_op_symbol(op: engine.FilterOp) -> str {
+    match op {
+        .Eq => "="
+        .Neq => "!="
+        .Gt => ">"
+        .Lt => "<"
+        .Gte => ">="
+        .Lte => "<="
+        .Contains => "contains"
+        .InValues => "in"
+        .Range => "in"
+    }
+}
+
+/// Format active filters as compact human- and model-readable conditions (e.g. `continent != Africa, year >= 1990`).
+pub fn format_active_filters_summary(filters: [engine.FilterSpec]) -> str {
+    if filters.is_empty() { return "none" }
+    let out = std.bytes.Bytes.with_capacity(128)
+    for i in 0..filters.len() {
+        if i > 0 { out.push_str(", ") }
+        let f = filters[i]
+        match f.op {
+            .InValues => {
+                out.push_str(f.column)
+                out.push_str(" in [")
+                if !f.values.is_empty() {
+                    for j in 0..f.values.len() {
+                        if j > 0 { out.push_str(", ") }
+                        out.push_str(f.values[j])
+                    }
+                } else {
+                    out.push_str(f.value)
+                }
+                out.push_byte(93u8)
+            }
+            .Range => {
+                out.push_str("${f.column} between ${f.min_val} and ${f.max_val}")
+            }
+            _ => {
+                out.push_str("${f.column} ${filter_op_symbol(f.op)} ${f.value}")
+            }
+        }
+    }
+    out.to_str() ?? "none"
+}
+
 /// Build minimal, transparent schema snapshot JSON (never sends full raw dataset).
 pub fn build_bounded_schema_json(meta: engine.DatasetMeta, send_samples: bool) -> str {
+    build_bounded_schema_json_with_limit(meta, send_samples, 5u64)
+}
+
+/// Build minimal schema snapshot JSON respecting `max_sample_rows` (hard-capped at 5)
+/// and suppressing exact stats for 1-row datasets when `send_samples` is false.
+pub fn build_bounded_schema_json_with_limit(
+    meta: engine.DatasetMeta,
+    send_samples: bool,
+    max_sample_rows: u64,
+) -> str {
     let out = std.bytes.Bytes.with_capacity(2048)
     out.push_str("{\"dataset\":\"")
     out.push_str(json_escape(meta.name))
@@ -152,6 +209,7 @@ pub fn build_bounded_schema_json(meta: engine.DatasetMeta, send_samples: bool) -
     out.push_u64(meta.row_count)
     out.push_str(",\"columns\":[")
     let max_cols = if meta.columns.len() > 64 { 64 } else { meta.columns.len() }
+    let sample_cap = if max_sample_rows > 5u64 { 5u64 } else { max_sample_rows }
     for i in 0..max_cols {
         if i > 0 { out.push_byte(44u8) }
         let c = meta.columns[i]
@@ -167,12 +225,12 @@ pub fn build_bounded_schema_json(meta: engine.DatasetMeta, send_samples: bool) -
         out.push_u64(c.unique_count)
         out.push_str(",\"nulls\":")
         out.push_u64(c.null_count)
-        if c.has_stats {
+        if c.has_stats && (meta.row_count > 1u64 || send_samples) {
             out.push_str(",\"min\":${c.numeric_min},\"max\":${c.numeric_max},\"mean\":${c.numeric_mean}")
         }
-        if send_samples && c.sample_values.len() > 0 {
+        if send_samples && sample_cap > 0u64 && c.sample_values.len() > 0 {
             out.push_str(",\"samples\":[")
-            let sc = if c.sample_values.len() > 6 { 6 } else { c.sample_values.len() }
+            let sc = if c.sample_values.len() > sample_cap { sample_cap } else { c.sample_values.len() }
             for j in 0..sc {
                 if j > 0 { out.push_byte(44u8) }
                 out.push_byte(34u8)

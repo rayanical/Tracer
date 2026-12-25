@@ -29,20 +29,19 @@ static void wake_pipe_locked(void) {
 }
 
 static void drain_pipe(void) {
-    int rfd;
     pthread_mutex_lock(&g_mu);
-    rfd = g_pipe[0];
-    pthread_mutex_unlock(&g_mu);
-    if (rfd < 0) return;
-
-    uint8_t buf[64];
-    for (;;) {
-        ssize_t n = read(rfd, buf, sizeof(buf));
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            break;
+    int rfd = g_pipe[0];
+    if (rfd >= 0) {
+        uint8_t buf[64];
+        for (;;) {
+            ssize_t n = read(rfd, buf, sizeof(buf));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
         }
     }
+    pthread_mutex_unlock(&g_mu);
 }
 
 static void set_dragging_over(int active) {
@@ -180,13 +179,43 @@ static int pasteboard_has_file_urls(id info) {
     id types = ((MsgId0)objc_msgSend)(pb, sel_registerName("types"));
     if (!types) return 0;
 
-    id t_url = ns_string("public.file-url");
     id t_fn = ns_string("NSFilenamesPboardType");
-    if (t_url && ((MsgBool1)objc_msgSend)(types, sel_registerName("containsObject:"), t_url)) {
-        return 1;
-    }
     if (t_fn && ((MsgBool1)objc_msgSend)(types, sel_registerName("containsObject:"), t_fn)) {
-        return 1;
+        id plist = ((MsgId1)objc_msgSend)(pb, sel_registerName("propertyListForType:"), t_fn);
+        if (plist && ((MsgBool1)objc_msgSend)(plist, sel_registerName("respondsToSelector:"),
+                (id)sel_registerName("count"))) {
+            if (((MsgU64_0)objc_msgSend)(plist, sel_registerName("count")) > 0) {
+                return 1;
+            }
+        }
+    }
+
+    id t_url = ns_string("public.file-url");
+    if (t_url && ((MsgBool1)objc_msgSend)(types, sel_registerName("containsObject:"), t_url)) {
+        Class url_cls = objc_getClass("NSURL");
+        Class arr_cls = objc_getClass("NSArray");
+        if (url_cls && arr_cls) {
+            id classes = ((MsgId1)objc_msgSend)((id)arr_cls, sel_registerName("arrayWithObject:"), (id)url_cls);
+            id objs = ((MsgId2)objc_msgSend)(pb, sel_registerName("readObjectsForClasses:options:"), classes, nil);
+            if (objs) {
+                unsigned long n = ((MsgU64_0)objc_msgSend)(objs, sel_registerName("count"));
+                for (unsigned long i = 0; i < n; i++) {
+                    id u = ((MsgIdU64)objc_msgSend)(objs, sel_registerName("objectAtIndex:"), i);
+                    if (u && ((MsgBool0)objc_msgSend)(u, sel_registerName("isFileURL"))) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        if (url_cls) {
+            id url_str = ((MsgId1)objc_msgSend)(pb, sel_registerName("stringForType:"), t_url);
+            if (url_str) {
+                id u = ((MsgId1)objc_msgSend)((id)url_cls, sel_registerName("URLWithString:"), url_str);
+                if (u && ((MsgBool0)objc_msgSend)(u, sel_registerName("isFileURL"))) {
+                    return 1;
+                }
+            }
+        }
     }
     return 0;
 }
@@ -366,9 +395,10 @@ static void delegate_open_files(id self, SEL _cmd, id sender, id filenames) {
     }
     if (g_orig_open_files) {
         ((MsgVoid2)g_orig_open_files)(self, _cmd, sender, filenames);
-    } else if (handled > 0 && sender) {
-        // NSApplicationDelegateReplySuccess == 0
-        ((MsgVoidU64)objc_msgSend)(sender, sel_registerName("replyToOpenOrPrint:"), 0UL);
+    } else if (sender && ((MsgBool1)objc_msgSend)(sender, sel_registerName("respondsToSelector:"),
+            (id)sel_registerName("replyToOpenOrPrint:"))) {
+        // NSApplicationDelegateReplySuccess == 0, NSApplicationDelegateReplyFailure == 2
+        ((MsgVoidU64)objc_msgSend)(sender, sel_registerName("replyToOpenOrPrint:"), handled > 0 ? 0UL : 2UL);
     }
 }
 
@@ -487,10 +517,32 @@ static void attach_if_ready(void) {
     if (win) attach_to_window(win);
 }
 
+static void unregister_window(id win) {
+    if (!win) return;
+    size_t write_idx = 0;
+    for (size_t i = 0; i < g_registered_win_count; i++) {
+        if (g_registered_windows[i] != win) {
+            g_registered_windows[write_idx++] = g_registered_windows[i];
+        }
+    }
+    for (size_t i = write_idx; i < g_registered_win_count; i++) {
+        g_registered_windows[i] = nil;
+    }
+    g_registered_win_count = write_idx;
+}
+
 static void observer_handle_notif(id self, SEL _cmd, id notif) {
     (void)self;
     (void)_cmd;
-    (void)notif;
+    if (notif) {
+        id name = ((MsgId0)objc_msgSend)(notif, sel_registerName("name"));
+        id close_name = ns_string("NSWindowWillCloseNotification");
+        if (name && close_name && ((MsgBool1)objc_msgSend)(name, sel_registerName("isEqualToString:"), close_name)) {
+            id obj = ((MsgId0)objc_msgSend)(notif, sel_registerName("object"));
+            unregister_window(obj);
+            return;
+        }
+    }
     attach_if_ready();
 }
 
@@ -511,16 +563,21 @@ static void install_notification_observer(void) {
     id obs = ((MsgId0)objc_msgSend)((id)obs_cls, sel_registerName("new"));
     if (!obs) return;
     id nc = ((MsgId0)objc_msgSend)((id)nc_cls, sel_registerName("defaultCenter"));
-    if (!nc) return;
+    if (!nc) {
+        ((MsgVoid0)objc_msgSend)(obs, sel_registerName("release"));
+        return;
+    }
 
     SEL add_sel = sel_registerName("addObserver:selector:name:object:");
     SEL cb_sel = sel_registerName("handleWindowNotif:");
     id n1 = ns_string("NSWindowDidBecomeMainNotification");
     id n2 = ns_string("NSWindowDidBecomeKeyNotification");
     id n3 = ns_string("NSApplicationDidFinishLaunchingNotification");
+    id n4 = ns_string("NSWindowWillCloseNotification");
     if (n1) ((MsgVoid4)objc_msgSend)(nc, add_sel, obs, cb_sel, n1, nil);
     if (n2) ((MsgVoid4)objc_msgSend)(nc, add_sel, obs, cb_sel, n2, nil);
     if (n3) ((MsgVoid4)objc_msgSend)(nc, add_sel, obs, cb_sel, n3, nil);
+    if (n4) ((MsgVoid4)objc_msgSend)(nc, add_sel, obs, cb_sel, n4, nil);
     g_observer = obs;
 }
 

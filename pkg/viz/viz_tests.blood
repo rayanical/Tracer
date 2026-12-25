@@ -83,7 +83,7 @@ test "anchor hit-testing works for bar, line, and pie charts" {
     assert hl.point_idx == 2u64
     assert hl.anchor_x == lpts[2].cx && hl.anchor_y == lpts[2].cy
 
-    // Pie angular hit-test: 2 equal slices -> right half is slice 0 (12..6 o'clock), left half is slice 1 (6..12 o'clock)
+    // Pie angular hit-test uses shared compute_pie_geometry (centered at pf.x + pf.w * 0.30)
     let pie_res = engine.AggregateResult {
         dataset_id: "ds_1",
         title: "Split",
@@ -93,14 +93,17 @@ test "anchor hit-testing works for bar, line, and pie charts" {
             engine.ChartPoint { label: "B", values: [50.0] },
         ],
     }
-    let cx = pf.x + pf.w * 0.5
-    let cy = pf.y + pf.h * 0.5
-    let hit_r = hit_test_chart_anchor(pie_res, pf, cx + 40.0, cy)
+    let pg = compute_pie_geometry(pf)
+    assert pg.cx == pf.x + pf.w * 0.30
+    assert pg.cy == pf.y + pf.h * 0.50
+    let hit_r = hit_test_chart_anchor(pie_res, pf, pg.cx + pg.ring_r, pg.cy)
     let .Some(hr) = hit_r else { assert false; return }
-    assert hr.point_idx == 0u64 && hr.anchor_x > cx
-    let hit_l = hit_test_chart_anchor(pie_res, pf, cx - 40.0, cy)
+    assert hr.point_idx == 0u64 && hr.anchor_x > pg.cx
+    let hit_l = hit_test_chart_anchor(pie_res, pf, pg.cx - pg.ring_r, pg.cy)
     let .Some(hll) = hit_l else { assert false; return }
-    assert hll.point_idx == 1u64 && hll.anchor_x < cx
+    assert hll.point_idx == 1u64 && hll.anchor_x < pg.cx
+    // Center hole and far corner miss the donut ring
+    assert hit_test_chart_anchor(pie_res, pf, pg.cx, pg.cy) is .None
     assert hit_test_chart_anchor(pie_res, pf, pf.x + 1.0, pf.y + 1.0) is .None
 }
 
@@ -137,4 +140,157 @@ test "native SVG, PNG (pkg/image), and CSV exporters emit valid artifacts" {
     assert csv.starts_with("Continent,Avg Life Exp\n")
     assert csv.contains("Oceania,74.3\n")
     assert csv.contains("Africa,48.9\n")
+}
+
+test "scatter numeric X geometry and 24pt nearest hit-test" {
+    let sc_res = engine.AggregateResult {
+        dataset_id: "ds_sc",
+        title: "GDP vs Life Exp",
+        chart_type: .Scatter,
+        points: [
+            engine.ChartPoint { label: "A", values: [50.0], x_numeric: .Some(10.0) },
+            engine.ChartPoint { label: "B", values: [60.0], x_numeric: .Some(20.0) },
+            engine.ChartPoint { label: "C", values: [80.0], x_numeric: .Some(100.0) },
+        ],
+    }
+    let pf = compute_plot_frame(sc_res, 640.0, 360.0)
+    let (pts, sb) = compute_scatter_points(sc_res, pf)
+    assert pts.len() == 3u64
+    assert sb.x_min <= 10.0 && sb.x_max >= 100.0
+    assert sb.x_ticks.len() >= 2u64
+    // Numeric spacing: distance from 20..100 must be far larger than 10..20
+    assert (pts[2].cx - pts[1].cx) > (pts[1].cx - pts[0].cx) * 3.0
+
+    // Hit within 24pt succeeds; far miss returns .None
+    let hit = hit_test_chart_anchor(sc_res, pf, pts[1].cx + 8.0, pts[1].cy - 6.0)
+    let .Some(hs) = hit else { assert false; return }
+    assert hs.point_idx == 1u64
+    assert hit_test_chart_anchor(sc_res, pf, pts[1].cx + 40.0, pts[1].cy + 40.0) is .None
+
+    // Fallback to index when x_numeric is .None
+    let fb_res = engine.AggregateResult {
+        dataset_id: "ds_sc2",
+        title: "Fallback",
+        chart_type: .Scatter,
+        points: [
+            engine.ChartPoint { label: "A", values: [10.0] },
+            engine.ChartPoint { label: "B", values: [20.0] },
+            engine.ChartPoint { label: "C", values: [30.0] },
+        ],
+    }
+    let (fb_pts, _fb_sb) = compute_scatter_points(fb_res, pf)
+    assert fb_pts.len() == 3u64
+    let d01 = fb_pts[1].cx - fb_pts[0].cx
+    let d12 = fb_pts[2].cx - fb_pts[1].cx
+    assert abs_f64((d01 - d12).to_f64()) < 1.0
+}
+
+test "all-negative Y headroom and extreme float stability" {
+    let neg_res = engine.AggregateResult {
+        dataset_id: "ds_neg",
+        title: "Deficits",
+        chart_type: .Bar,
+        points: [
+            engine.ChartPoint { label: "Q1", values: [-100.0] },
+            engine.ChartPoint { label: "Q2", values: [-50.0] },
+            engine.ChartPoint { label: "Q3", values: [-10.0] },
+        ],
+    }
+    let pf = compute_plot_frame(neg_res, 640.0, 360.0)
+    assert pf.y_min <= -100.0
+    assert pf.y_max == 0.0
+
+    let t_huge = compute_nice_ticks(1e308, 1e308, 5)
+    assert t_huge.len() >= 2u64
+    let t_span = compute_nice_ticks(-1e308, 1e308, 5)
+    assert t_span.len() >= 2u64
+    let t_nan = compute_nice_ticks(0.0, 0.0 / 0.0, 5)
+    assert t_nan.len() == 2u64
+
+    assert format_compact(0.0002, .Number) == "0.0002"
+    assert format_compact(0.000002, .Number).contains("e-")
+    assert format_compact(1e308, .Number).contains("e+")
+    assert format_compact(0.0 / 0.0, .Number) == "NaN"
+}
+
+test "Pie, Scatter, and multi-series Area exports plus formula-safe compare_by CSV" {
+    // Pie SVG + PNG
+    let pie_res = engine.AggregateResult {
+        dataset_id: "ds_p",
+        title: "Share",
+        chart_type: .Pie,
+        points: [
+            engine.ChartPoint { label: "Asia", values: [60.0] },
+            engine.ChartPoint { label: "Europe", values: [40.0] },
+        ],
+    }
+    let pie_svg = render_chart_svg(pie_res.clone(), 640, 400, true)
+    assert pie_svg.contains("<path ") && pie_svg.contains(" A ") && pie_svg.contains("total")
+    assert !pie_svg.contains("stroke-dasharray")
+    let pie_png = render_chart_png(pie_res, 400, 260, true)?
+    assert pie_png.len() > 200 && pie_png[0] == 0x89u8
+
+    // Scatter SVG + PNG
+    let sc_res = engine.AggregateResult {
+        dataset_id: "ds_s",
+        title: "Temp vs Latency",
+        chart_type: .Scatter,
+        points: [
+            engine.ChartPoint { label: "p1", values: [12.0], x_numeric: .Some(10.0) },
+            engine.ChartPoint { label: "p2", values: [24.0], x_numeric: .Some(20.0) },
+            engine.ChartPoint { label: "p3", values: [50.0], x_numeric: .Some(100.0) },
+        ],
+    }
+    let sc_svg = render_chart_svg(sc_res.clone(), 640, 400, true)
+    assert sc_svg.contains("<circle ") && sc_svg.contains(">100<")
+    let sc_png = render_chart_png(sc_res, 400, 260, true)?
+    assert sc_png.len() > 200 && sc_png[0] == 0x89u8
+
+    // Multi-series Area SVG + PNG anchored at zero with missing gap
+    let ms_res = engine.AggregateResult {
+        dataset_id: "ds_ms",
+        title: "Multi Area",
+        chart_type: .Area,
+        x_axis_key: "year",
+        x_axis_label: "Year",
+        series_labels: ["Africa", "Europe"],
+        points: [
+            engine.ChartPoint { label: "1990", values: [40.0, 70.0] },
+            engine.ChartPoint { label: "1995", values: [0.0, 0.0], is_missing: true },
+            engine.ChartPoint { label: "2000", values: [55.0, 76.0] },
+            engine.ChartPoint { label: "2005", values: [60.0, 79.0] },
+        ],
+    }
+    let ms_svg = render_chart_svg(ms_res.clone(), 640, 400, true)
+    assert ms_svg.contains(series_color(0, true).hex())
+    assert ms_svg.contains(series_color(1, true).hex())
+    assert ms_svg.contains("Africa") && ms_svg.contains("Europe")
+    let ms_png = render_chart_png(ms_res.clone(), 400, 260, true)?
+    assert ms_png.len() > 200 && ms_png[0] == 0x89u8
+
+    // CSV uses series_labels and neutralizes formula injection
+    let csv_ms = export_result_csv(ms_res)
+    assert csv_ms.starts_with("Year,Africa,Europe\n")
+
+    let inj_res = engine.AggregateResult {
+        dataset_id: "ds_inj",
+        title: "Safety",
+        x_axis_label: "Item",
+        y_axis_labels: ["Value"],
+        points: [
+            engine.ChartPoint { label: "=CMD|calc", values: [-42.5] },
+            engine.ChartPoint { label: "+1+1", values: [1.0] },
+            engine.ChartPoint { label: "-danger", values: [2.0] },
+            engine.ChartPoint { label: "@SUM(A1)", values: [3.0] },
+            engine.ChartPoint { label: "\ttab", values: [4.0] },
+            engine.ChartPoint { label: "\rcr", values: [5.0] },
+        ],
+    }
+    let csv_inj = export_result_csv(inj_res)
+    assert csv_inj.contains("'=CMD|calc,-42.5\n")
+    assert csv_inj.contains("'+1+1,1\n") || csv_inj.contains("'+1+1,1.0\n")
+    assert csv_inj.contains("'-danger,")
+    assert csv_inj.contains("'@SUM(A1),")
+    assert csv_inj.contains("'\ttab,")
+    assert csv_inj.contains("\"'\\rcr\"") || csv_inj.contains("'\rcr")
 }

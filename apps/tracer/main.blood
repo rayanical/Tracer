@@ -191,6 +191,9 @@ priv fn run_screenshot_cli(out_dir: str) -> u8 needs {
     s.hover_point = .Some(0u64)
     s.hover_anchor_x = bar_ax
     s.hover_anchor_y = bar_ay
+    s.hover_t.snap(1.0)
+    s.tip_x.snap(bar_ax)
+    s.tip_y.snap(bar_ay)
     s.bump_rev()
     ok = capture_shot(mut sh, s, w_pt, h_pt, true, "${out_dir}/bar-dark.png", "bar-dark") && ok
 
@@ -398,9 +401,15 @@ priv fn profile_dataset(
         let tv1 = std.sys.Clock.now()
 
         let rss2 = duckdb.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)
+        let vlist_ms = ns_to_ms(tv1 - tv0)
         let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
-            "{\"phase\":\"interaction\",\"dataset\":\"${label}\",\"chart_switch_ms\":${ns_to_ms(ts1 - ts0)},\"filter_toggle_ms\":${ns_to_ms(tf1 - tf0)},\"hover_100_rev_delta\":${rev_delta},\"scroll_row\":${target_row},\"vlist_scroll_ms\":${ns_to_ms(tv1 - tv0)},\"row_loaded\":${s.table_cache.row_at(target_row) is .Some(_)},\"peak_rss_mib\":${rss2}}\n"
+            "{\"phase\":\"interaction\",\"dataset\":\"${label}\",\"chart_switch_ms\":${ns_to_ms(ts1 - ts0)},\"filter_toggle_ms\":${ns_to_ms(tf1 - tf0)},\"hover_100_rev_delta\":${rev_delta},\"scroll_row\":${target_row},\"vlist_scroll_ms\":${vlist_ms},\"row_loaded\":${s.table_cache.row_at(target_row) is .Some(_)},\"peak_rss_mib\":${rss2}}\n"
         ))
+        if label == "1m" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+                "1M VList jump: ${vlist_ms} ms\n"
+            ))
+        }
     }
     true
 }
@@ -451,7 +460,7 @@ priv fn run_profile_cli() -> u8 needs {
         "{\"phase\":\"cold_metal_first_frame\",\"shader_reload_ms\":${ns_to_ms(t_sh1 - t_sh0)},\"total_ms\":${ns_to_ms(tc1 - tc0)},\"peak_rss_mib\":${duckdb.peak_rss_bytes().to_f64() / (1024.0 * 1024.0)}}\n"
     ))
 
-    // Measure chart morph frame time (sampling + layout + real custom Metal flush)
+    // Measure chart morph frame time split into avg_step_ms vs avg_render_ms
     let ws_m = engine.Workspace.open("", "", 4) catch { _ => return 1u8 }
     defer ws_m.close()
     let ms = AppState { dark_mode: true, sidebar_open: true, shader_installed: true }
@@ -462,16 +471,23 @@ priv fn run_profile_cli() -> u8 needs {
     flush_db_sync(mut ws_m, mut ms)
     let morph_scene = ui.Scene.open<Msg>(1024u64, w_pt, h_pt)
     morph_scene.prefer(.Instant)
-    let tm0 = std.sys.Clock.now()
+    let step_ns_sum: u64 = 0u64
+    let render_ns_sum: u64 = 0u64
     for _ in 0..10u64 {
         let _ = ms.chart_morph.step(0.016)
         ms.bump_rev()
+        let ts0 = std.sys.Clock.now()
         let mk = morph_scene.step_host_text_with(ms, mut sh, sh.host_text(), draw_app)
+        let ts1 = std.sys.Clock.now()
         let _ = sh.flush_offscreen(morph_scene.slab.v.decl.bytes.view_of(), mk, false)
+        let ts2 = std.sys.Clock.now()
+        step_ns_sum += (ts1 - ts0)
+        render_ns_sum += (ts2 - ts1)
     }
-    let tm1 = std.sys.Clock.now()
+    let avg_step_ms = ns_to_ms(step_ns_sum) / 10.0
+    let avg_render_ms = ns_to_ms(render_ns_sum) / 10.0
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
-        "{\"phase\":\"chart_morph_10f\",\"avg_frame_ms\":${ns_to_ms(tm1 - tm0) / 10.0}}\n"
+        "{\"phase\":\"chart_morph_10f\",\"avg_step_ms\":${avg_step_ms},\"avg_render_ms\":${avg_render_ms},\"avg_frame_ms\":${avg_step_ms + avg_render_ms}}\n"
     ))
 
     let ok = true
@@ -556,10 +572,6 @@ priv fn run_desktop_loop(
         // Drain any completed background worker events immediately and flush any follow-up DB/AI commands
         let _ = drain_worker_events(mut state, evt_rx)
         flush_to_channels(mut state, db_tx, ai_tx)
-        // Advance smooth chart morphs & cursor spring when actively animating
-        if state.is_fast_animating() {
-            let _ = state.step_animations(state.now_ns)
-        }
 
         r.sh.clear()
         let th: ui.tokens.Theme = if state.dark_mode { .Dark } else { .Light }
@@ -584,9 +596,10 @@ priv fn run_desktop_loop(
             r.sh.every("worker_poll", std.time.millis(8), .PollWorkers)
         }
         if state.is_fast_animating() {
+            r.sh.every("fast_anim", std.time.millis(16), .AnimTick)
             r.sh.frame()
         } else if state.light_rig.needs_ambient_tick(state.now_ns) {
-            r.sh.every("ambient_light", std.time.millis(66), .AnimTick)
+            r.sh.every("ambient_light", std.time.millis(33), .AnimTick)
         }
         if !state.toast_msg.is_empty() && state.toast_until_ns > 0u64 {
             r.sh.at("toast_clear", state.toast_until_ns, .DismissToast)
@@ -657,6 +670,12 @@ priv fn run_desktop_loop(
                             flush_to_channels(mut state, db_tx, ai_tx)
                         }
                         other => {
+                            if other is .WindowChanged(_) {
+                                let rm = macos_drop.prefers_reduce_motion()
+                                if rm != state.light_rig.reduce_motion {
+                                    state.sync_reduce_motion(rm)
+                                }
+                            }
                             handle_msg(mut state, move other, mut sink)
                             flush_to_channels(mut state, db_tx, ai_tx)
                         }
@@ -665,6 +684,11 @@ priv fn run_desktop_loop(
                 }
                 .ShellChange { slot, info } => {
                     state.now_ns = std.sys.Clock.now()
+                    state.light_rig.on_focus(info.focused, state.now_ns)
+                    let rm = macos_drop.prefers_reduce_motion()
+                    if rm != state.light_rig.reduce_motion {
+                        state.sync_reduce_motion(rm)
+                    }
                     pump = r.finish_shell_change(slot, info)
                 }
             }
