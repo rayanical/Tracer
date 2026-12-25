@@ -8,13 +8,13 @@ A local-first desktop app for exploring CSV, TSV, Excel, JSON, and Parquet files
 
 Compiles to a 3.6 MB native binary (21 MB macOS DMG including DuckDB v1.5.6) with 71.8 ms cold window startup, 125 FPS Metal charts, and 6.35 ms jumps across million-row tables.
 
-[Features](#features) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [Architecture](#architecture) · [Development](DEVELOPMENT.md)
-
-<br />
-
-<img src="assets/screenshots/explore-dark.png" alt="Tracer dark workspace" width="100%" />
+[Demo](#demo) · [Features](#features) · [Screenshots](#screenshots) · [Benchmarks](#benchmarks) · [Architecture](#architecture) · [Development](DEVELOPMENT.md)
 
 </div>
+
+## Demo
+
+https://github.com/user-attachments/assets/69fd0435-eeb9-4caa-b3d3-80c8041eaaa9
 
 ## Features
 
